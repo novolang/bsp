@@ -1,0 +1,456 @@
+// nrf_qspi_nor — the external NOR flash of a Nordic nRF52840 board as a
+// block device, through the QSPI, the chip's serial memory interface.
+//
+// The driver is written from the nRF52840 Product Specification v1.11,
+// § 6.19 (QSPI), and the MX25R6435F datasheet; the rules of the part,
+// the geometry and the two rules of a flash live in nor_mx25r.nv, over
+// the bus this file implements.
+//
+// The QSPI moves bytes between the part and RAM by EasyDMA.  A read is
+// the part's address, a RAM address and a byte count (READ.SRC, READ.DST,
+// READ.CNT) and the READSTART task; a program is the same three for the
+// WRITE group and the WRITESTART task; an erase is the sector's address
+// and the length code 0 for 4 KB (ERASE.PTR, ERASE.LEN) and the
+// ERASESTART task.  Each ends with the READY event.  The peripheral sends
+// the part's write-enable and the read and program opcode IFCONFIG0
+// names, and it needs word-aligned RAM addresses and byte counts that are
+// multiples of 4, which the rules of nor_mx25r.nv keep.  Any other
+// instruction, the identity, the status register and the write of the
+// status register, goes through the custom instruction registers
+// (CINSTRCONF, CINSTRDAT0 and CINSTRDAT1): the opcode and its length in
+// bytes, the data bytes in DAT0, and READY when the part has answered.
+//
+// The set-up.  The first operation starts the peripheral: the six pins
+// become outputs and are given to it (PSEL), the interface is set to the
+// quad opcodes READ4O (0x6B) and PP4O (0x32) at 8 MHz, SPI mode 0, and
+// the peripheral is enabled and activated.  The part's identity is read
+// and compared with the MX25R6435F's, C2 28 17: a different one leaves
+// the peripheral disabled, every operation answers as a part that did not
+// respond, and `id` answers what was read, so a program can report it.
+// The quad commands need the part's QE bit, bit 6 of its status register,
+// which is not volatile: the set-up writes it when it reads 0 and reads
+// it back.
+//
+// The errata.  nRF52840 anomaly 215 (QSPI: the peripheral waits for the
+// part's answer when the interface registers are written): the workaround
+// is to give the peripheral an ACTIVATE with the pins disconnected before
+// IFCONFIG1, IFTIMING or CINSTRCONF is written, and to put the pins back
+// after.  It is applied before each of them, as Nordic's nrfx does for
+// every nRF52840 revision (nrf52_erratas.h).
+//
+// What nrfx_qspi and Zephyr's nrf_qspi_nor driver do, read before this
+// driver was written (nrfx_qspi.c, nrf_qspi_nor.c; nothing written from
+// either): both wait for READY after each task with a bound, both set the
+// level of IO2 and IO3 high during a custom instruction so the part's
+// write-protect and hold inputs are inactive while it is not in quad
+// mode, both poll the status register's WIP bit after a program or an
+// erase, and both write the QE bit with a one-byte WRSR for this part.
+//
+// The two rules of a flash and the reserved region are nor_mx25r.nv's;
+// the result codes are the catalogue's, FLASH_OK 0, FLASH_OUTSIDE_REGION
+// 1, FLASH_MISALIGNED 2, FLASH_SETS_BITS 3 and FLASH_FAILED 5.  The
+// board's manifest names the bytes of the part a block device may touch
+// in its `[flash]` table, the `data` key with a `device` (docs/manifest.md),
+// and the board builds the driver on them with `bsp.board.block_region_start()`
+// and `bsp.board.block_region_bytes()`: byte offsets from the part's
+// first byte.
+//
+// The blocks.  A block is the first 512 bytes of one sector of the
+// region, so erasing a block's sector never touches another block, and a
+// program's 512-byte buffer is a whole block; block n is the region's
+// sector n.
+//
+// The rates, measured on the nRF52840-DK with the core at 64 MHz and the
+// interface at 8 MHz (tests/qspi.sh, three runs): an erase of one 4 KB
+// sector holds the core for 86 to 95 ms, a block's write (the erase of its
+// sector and the program of its 512 bytes, two pages) for 100 to 107 ms,
+// and the program alone takes 24.2 ms for 512 bytes, 21 kB/s; a read of
+// 512 bytes takes 11.2 ms, 45 kB/s.  The core waits for each of them.
+//
+// The driver is polled: it enables no interrupt, and every operation is
+// finished when the method returns.  It keeps no state of its own, but
+// for the peripheral's registers and one static buffer, shared by every
+// value of it: the staging buffer EasyDMA moves bytes through, a page of
+// 256 bytes and three to align it.
+
+use embedded_hal
+use nrf_gpio
+use nor_mx25r
+
+pub peripheral type NrfQspiRegs
+    register TASKS_ACTIVATE at 0x000 : u32
+    register TASKS_READSTART at 0x004 : u32
+    register TASKS_WRITESTART at 0x008 : u32
+    register TASKS_ERASESTART at 0x00C : u32
+    register EVENTS_READY at 0x100 : u32
+    register INTENCLR at 0x308 : u32
+    register ENABLE at 0x500 : u32
+    register READ_SRC at 0x504 : u32
+    register READ_DST at 0x508 : u32
+    register READ_CNT at 0x50C : u32
+    register WRITE_DST at 0x510 : u32
+    register WRITE_SRC at 0x514 : u32
+    register WRITE_CNT at 0x518 : u32
+    register ERASE_PTR at 0x51C : u32
+    register ERASE_LEN at 0x520 : u32
+    register PSEL_SCK at 0x524 : u32
+    register PSEL_CSN at 0x528 : u32
+    register PSEL_IO0 at 0x530 : u32
+    register PSEL_IO1 at 0x534 : u32
+    register PSEL_IO2 at 0x538 : u32
+    register PSEL_IO3 at 0x53C : u32
+    register IFCONFIG0 at 0x544 : u32
+    register IFCONFIG1 at 0x600 : u32
+    register CINSTRCONF at 0x634 : u32
+    register CINSTRDAT0 at 0x638 : u32
+    register IFTIMING at 0x640 : u32
+
+// IFCONFIG0: READOC 3 is READ4O (0x6B) and WRITEOC 2 is PP4O (0x32), the
+// 24-bit address, the 256-byte page; the page program the part takes.
+let IFCONFIG0_QUAD = 0x13
+// IFCONFIG1: SCKDELAY 5 sixteen-megahertz periods of chip select high
+// between two commands, SCKFREQ 3 for 32 MHz / 4 = 8 MHz, SPI mode 0.
+let IFCONFIG1_8MHZ = 0x30000005
+
+// PIN_CNF of a QSPI pin: an output with the input buffer connected, no
+// pull and high drive (H0H1, bits 8 to 10 = 3), as the peripheral's pins
+// are set up in the product specification.
+let PIN_QSPI = 0x301
+
+// CINSTRCONF: the opcode in bits 0 to 7, the length in bytes, opcode
+// included, in bits 8 to 11, IO2 and IO3 held high (bits 12 and 13), and
+// the part's write-enable before the instruction (bit 15).
+let CINSTR_IO23_HIGH = 0x3000
+let CINSTR_WREN = 0x8000
+
+// The part's opcodes: RDID, RDSR and WRSR.
+let OP_RDID = 0x9F
+let OP_RDSR = 0x05
+let OP_WRSR = 0x01
+
+// The status register's bits: WIP, a program or an erase is running, and
+// QE, the quad commands are on.
+let SR_WIP = 0x01
+let SR_QE = 0x40
+
+// A PSEL value that leaves a pin disconnected: bit 31, CONNECT, set.
+let PSEL_OFF = 0xFFFFFFFF
+
+// The polls a wait makes before it gives up.  A sector erase takes up to
+// 240 ms by the datasheet, and one poll of the status register is a
+// custom instruction of some ten microseconds, so this is far longer than
+// the part takes.
+let POLLS = 4000000
+
+// The staging buffer: one page of 256 bytes, and three more so that its
+// word-aligned start is inside the array.  What the identity read
+// answered is kept beside it, for `id`.
+static QSPI_STAGE : [u8; 260]
+static QSPI_ID : [u8; 4]
+
+// The block device on the part's region from `base`, `size` bytes long,
+// counted from the part's first byte.  `sck`, `csn`, `io0`, `io1`, `io2`
+// and `io3` are the six pins (32 × port + n, all on port 0 here), and
+// `gpio` the port they are on.
+pub @value
+struct NrfQspiNor
+    qspi: NrfQspiRegs
+    gpio: NrfGpio
+    base: Int
+    size: Int
+    sck: Int
+    csn: Int
+    io0: Int
+    io1: Int
+    io2: Int
+    io3: Int
+
+impl NorBus[hw] for NrfQspiNor
+    // The three bytes RDID answers, the manufacturer's highest.
+    @no_alloc
+    fn rdid(self) -> Int [hw]
+        if not self.cinstr(OP_RDID, 4, 0, 0)
+            // cov: skip — reached only when the part never answers the custom instruction, which a part that is soldered on and powered does not do
+            return 0
+        let d = self.qspi.cinstrdat0_read()
+        ((d & 0xFF) << 16) | (d & 0xFF00) | ((d >> 16) & 0xFF)
+
+    @no_alloc
+    fn load(self, addr: Int, n: Int) -> Bool [hw]
+        if not self.started()
+            return false
+        let q = self.qspi
+        q.events_ready_write(0)
+        q.read_src_write(addr)
+        q.read_dst_write(stage_addr())
+        q.read_cnt_write(n)
+        // EasyDMA writes the staging buffer, so the program's reads of it
+        // must not move ahead of the event.
+        hw.compiler_fence()
+        q.tasks_readstart_write(1)
+        let done = self.wait_ready()
+        hw.compiler_fence()
+        done
+
+    @no_alloc
+    fn store(self, addr: Int, n: Int) -> Bool [hw]
+        if not self.started()
+            // cov: skip — the scan before a program reads the part first and answers FLASH_FAILED when it is gone, so a store never meets a peripheral that is not enabled
+            return false
+        let q = self.qspi
+        q.events_ready_write(0)
+        q.write_dst_write(addr)
+        q.write_src_write(stage_addr())
+        q.write_cnt_write(n)
+        // EasyDMA reads the staging buffer when the task runs, so the
+        // program's stores to it must not move past the task.
+        hw.compiler_fence()
+        q.tasks_writestart_write(1)
+        if not self.wait_ready()
+            // cov: skip — reached only when the QSPI never raises READY, which an enabled and activated peripheral does not do
+            return false
+        self.wait_idle()
+
+    @no_alloc
+    fn erase_sector(self, addr: Int) -> Bool [hw]
+        if not self.started()
+            return false
+        let q = self.qspi
+        q.events_ready_write(0)
+        q.erase_ptr_write(addr)
+        q.erase_len_write(0)
+        q.tasks_erasestart_write(1)
+        if not self.wait_ready()
+            // cov: skip — reached only when the QSPI never raises READY, which an enabled and activated peripheral does not do
+            return false
+        self.wait_idle()
+
+    @no_alloc
+    fn stage_get(self, i: Int) -> Int [hw]
+        hw.mem_read8(stage_addr() + i) & 0xFF
+
+    @no_alloc
+    fn stage_set(self, i: Int, v: Int) [hw]
+        hw.mem_write8(stage_addr() + i, v & 0xFF)
+
+impl BlockDevice for NrfQspiNor
+    // 512 when the region holds a block, 0 when it holds none.
+    @no_alloc
+    fn block_size(self) -> Int [hw]
+        if nor_mx25r.nor_block_count(self.base, self.size) > 0 then NOR_BLOCK else 0
+
+    // One block per sector of the region; none when the region is not
+    // whole sectors inside the part.
+    @no_alloc
+    fn block_count(self) -> Int [hw]
+        nor_mx25r.nor_block_count(self.base, self.size)
+
+    // Replaces `dst`'s bytes with block `block`'s 512; false, with `dst`
+    // empty, for a block the device does not have.
+    @no_alloc
+    fn read_block(self, block: Int, var dst: Vec[u8; 512]) -> Bool [hw]
+        nor_mx25r.nor_read_block(self, self.base, self.size, block, var dst)
+
+    // Erases block `block`'s sector and programs `src`'s bytes into it;
+    // false for a block the device does not have and for a block that
+    // does not read back as written.
+    @no_alloc
+    fn write_block(self, block: Int, var src: Vec[u8; 512]) -> Bool [hw]
+        nor_mx25r.nor_write_block(self, self.base, self.size, block, var src)
+
+    // Erases block `block`'s sector, so every byte of the block reads
+    // 0xFF; false for a block the device does not have.
+    @no_alloc
+    fn erase_block(self, block: Int) -> Bool [hw]
+        nor_mx25r.nor_erase_block(self, self.base, self.size, block)
+
+impl NrfQspiNor
+    // The same part and pins on another region of it, counted from the
+    // part's first byte: a bootloader rebuilds the board's driver on the
+    // staged slot and on the backup of slot A this way (hal.boot), and the
+    // driver then keeps to that region as it keeps to the reserved one.
+    @no_alloc
+    fn at_region(self, base: Int, size: Int) -> NrfQspiNor
+        NrfQspiNor { qspi: self.qspi, gpio: self.gpio, base: base, size: size,
+                     sck: self.sck, csn: self.csn, io0: self.io0, io1: self.io1,
+                     io2: self.io2, io3: self.io3 }
+
+    // The bytes an erase clears: a sector, 4096.
+    @no_alloc
+    fn erase_size(self) -> Int
+        NOR_SECTOR
+
+    // The bytes a write programs at a time: a 32-bit word.
+    @no_alloc
+    fn write_size(self) -> Int
+        NOR_WORD
+
+    // Erases the sector whose first address is `addr`, counted from the
+    // part's first byte, so every byte of it reads 0xFF.
+    // FLASH_OUTSIDE_REGION for a sector outside the reserved region,
+    // FLASH_MISALIGNED for an address that is not a sector's first,
+    // FLASH_FAILED when the part did not erase.
+    @no_alloc
+    fn erase(self, addr: Int) -> Int [hw]
+        nor_mx25r.nor_erase(self, self.base, self.size, addr)
+
+    // Programs `src`'s bytes from `addr`.  FLASH_OUTSIDE_REGION when a
+    // byte would land outside the reserved region, FLASH_MISALIGNED when
+    // `addr` or the length is not a whole number of words,
+    // FLASH_SETS_BITS when a byte would set a bit the part holds at 0
+    // (nothing is programmed then), FLASH_FAILED when the part did not
+    // program or the bytes do not read back.
+    @no_alloc
+    fn write(self, addr: Int, var src: Vec[u8; 512]) -> Int [hw]
+        nor_mx25r.nor_write(self, self.base, self.size, addr, var src)
+
+    // Replaces `dst`'s bytes with the `n` bytes at `addr`, at most 512, a
+    // whole number of words from a word-aligned address.
+    @no_alloc
+    fn read(self, addr: Int, n: Int, var dst: Vec[u8; 512]) -> Int [hw]
+        nor_mx25r.nor_read(self, self.base, self.size, addr, n, var dst)
+
+    // The identity the part answered when the peripheral was started, the
+    // manufacturer's byte highest: 0xC22817 for an MX25R6435F, and what
+    // else was read when it is another part, or 0 before the first
+    // operation and when the part did not answer.
+    @no_alloc
+    fn id(self) -> Int [hw]
+        let _ = self.started()
+        (hw.mem_read8(addr_of(QSPI_ID)) << 16) | (hw.mem_read8(addr_of(QSPI_ID) + 1) << 8)
+            | hw.mem_read8(addr_of(QSPI_ID) + 2)
+
+    // Whether the peripheral is enabled, starting it first when it is not.
+    @no_alloc
+    fn started(self) -> Bool [hw]
+        if self.qspi.enable_read() == 1
+            return true
+        self.start()
+        self.qspi.enable_read() == 1
+
+    // Sets the pins and the interface up, enables and activates the
+    // peripheral, reads the part's identity and sets its QE bit.  A
+    // peripheral is left disabled when the part is not the MX25R6435F.
+    @no_alloc
+    fn start(self) [hw]
+        let q = self.qspi
+        // The pins are outputs, chip select high, before the peripheral
+        // owns them.
+        self.gpio.port_of(self.csn).outset_write(int.shl(1, self.csn & 31))
+        self.pin(self.sck)
+        self.pin(self.csn)
+        self.pin(self.io0)
+        self.pin(self.io1)
+        self.pin(self.io2)
+        self.pin(self.io3)
+        q.intenclr_write(1)
+        self.connect()
+        self.fix_215()
+        q.ifconfig0_write(IFCONFIG0_QUAD)
+        q.ifconfig1_write(IFCONFIG1_8MHZ)
+        q.enable_write(1)
+        q.events_ready_write(0)
+        q.tasks_activate_write(1)
+        // cov: skip — reached only when the QSPI never raises READY after ACTIVATE, which a peripheral with its pins connected to a powered part does not do
+        if not self.wait_ready()
+            q.enable_write(0)
+            return
+        let id = self.rdid()
+        hw.mem_write8(addr_of(QSPI_ID), (id >> 16) & 0xFF)
+        hw.mem_write8(addr_of(QSPI_ID) + 1, (id >> 8) & 0xFF)
+        hw.mem_write8(addr_of(QSPI_ID) + 2, id & 0xFF)
+        if id != NOR_ID or not self.quad_on()
+            q.enable_write(0)
+
+    // Makes the part's QE bit 1, writing the status register when it is
+    // 0, and reads it back.
+    @no_alloc
+    fn quad_on(self) -> Bool [hw]
+        if not self.cinstr(OP_RDSR, 2, 0, 0)
+            // cov: skip — reached only when the part never answers the custom instruction, which a part that is soldered on and powered does not do
+            return false
+        let sr = self.qspi.cinstrdat0_read() & 0xFF
+        if (sr & SR_QE) != 0
+            return true
+        // cov: skip — the write of the status register runs once in the life of a part, and a part whose QE bit is already set (every part of the bench) never runs it
+        if not self.cinstr(OP_WRSR, 2, CINSTR_WREN, sr | SR_QE)
+            return false
+        // cov: skip — the write of the status register runs once in the life of a part, and a part whose QE bit is already set (every part of the bench) never runs the wait after it
+        if not self.wait_idle()
+            return false
+        // cov: skip — the write of the status register runs once in the life of a part, and a part whose QE bit is already set (every part of the bench) never runs the read back after it
+        if not self.cinstr(OP_RDSR, 2, 0, 0)
+            return false
+        // cov: skip — the write of the status register runs once in the life of a part, and a part whose QE bit is already set (every part of the bench) never checks the bit it wrote
+        (self.qspi.cinstrdat0_read() & SR_QE) != 0
+
+    // One custom instruction of `len` bytes, the opcode included, with
+    // the write-enable before it when `wren` is CINSTR_WREN and `d0` in
+    // DAT0 as the bytes after the opcode; the part's answer is DAT0
+    // when it has finished.
+    @no_alloc
+    fn cinstr(self, opcode: Int, len: Int, wren: Int, d0: Int) -> Bool [hw]
+        let q = self.qspi
+        self.fix_215()
+        q.cinstrdat0_write(d0)
+        q.events_ready_write(0)
+        q.cinstrconf_write(opcode | (len << 8) | CINSTR_IO23_HIGH | wren)
+        self.wait_ready()
+
+    // Waits until the part's WIP bit is 0, the end of a program or an
+    // erase.
+    @no_alloc
+    fn wait_idle(self) -> Bool [hw]
+        for _i in 0..POLLS
+            if self.cinstr(OP_RDSR, 2, 0, 0) and (self.qspi.cinstrdat0_read() & SR_WIP) == 0
+                return true
+        // cov: skip — reached only when the part is still busy after four million polls, which a part that finishes an erase in 240 ms does not do
+        false
+
+    // Waits for the READY event.
+    @no_alloc
+    fn wait_ready(self) -> Bool [hw]
+        for _i in 0..POLLS
+            if self.qspi.events_ready_read() != 0
+                return true
+        // cov: skip — reached only when the QSPI never raises READY, which an enabled and activated peripheral does not do
+        false
+
+    // Gives the six pins to the peripheral.
+    @no_alloc
+    fn connect(self) [hw]
+        let q = self.qspi
+        q.psel_sck_write(self.sck)
+        q.psel_csn_write(self.csn)
+        q.psel_io0_write(self.io0)
+        q.psel_io1_write(self.io1)
+        q.psel_io2_write(self.io2)
+        q.psel_io3_write(self.io3)
+
+    // Anomaly 215: an ACTIVATE with the pins disconnected before the
+    // interface registers or CINSTRCONF are written, so the peripheral
+    // does not wait for the part's answer; the pins go back after.
+    @no_alloc
+    fn fix_215(self) [hw]
+        let q = self.qspi
+        q.psel_sck_write(PSEL_OFF)
+        q.psel_csn_write(PSEL_OFF)
+        q.psel_io0_write(PSEL_OFF)
+        q.psel_io1_write(PSEL_OFF)
+        q.psel_io2_write(PSEL_OFF)
+        q.psel_io3_write(PSEL_OFF)
+        q.events_ready_write(0)
+        q.tasks_activate_write(1)
+        let _ = self.wait_ready()
+        self.connect()
+
+    // One QSPI pin: an output with the input buffer connected.
+    @no_alloc
+    fn pin(self, pin: Int) [hw]
+        self.gpio.port_of(pin).dirset_write(int.shl(1, pin & 31))
+        self.gpio.port_of(pin).pin_cnf_write(pin & 31, PIN_QSPI)
+
+// The staging buffer's first word-aligned address.
+@no_alloc
+fn stage_addr() -> Int
+    (addr_of(QSPI_STAGE) + 3) & 0xFFFFFFFC

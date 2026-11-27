@@ -1,0 +1,29 @@
+// orbit/bsp/nordic/nrf52/nrf52832-dk/src/bsp.nv
+//
+// The nrf52832-dk board.  Its chip is the package `nrf52832`, in `chips/`
+// beside this package's directory: the clock, the interrupt lines, the
+// peripherals and the hooks that drive them.  The build reads the chip's
+// src/chip.nv and this file as one board layer.  This file holds what is
+// around the chip: the pins of the `board` block.
+bsp Nrf52832dk
+    chip          "nrf52832"
+
+    // hand-edit board begin: the SVD does not describe the board's pins
+    // The board's pins (nRF52832-DK user guide, PCA10040): the four LEDs
+    // and buttons on port 0, and the UART0 pins routed to the J-Link
+    // virtual COM port, the same wiring as the nRF52840-DK.  The LED and
+    // button numbers are the document's and not yet checked on a board.
+    board
+        led1     17
+        led2     18
+        led3     19
+        led4     20
+        button1  13
+        button2  14
+        button3  15
+        button4  16
+        uart_txd 6
+        uart_rxd 8
+        uart_rts 5
+        uart_cts 7
+    // hand-edit board end

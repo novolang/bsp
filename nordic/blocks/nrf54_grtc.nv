@@ -1,0 +1,214 @@
+// nrf54_grtc — the global real-time counter of Nordic's nRF54L chips,
+// as a clock in microseconds for delays and tick counts, with the
+// compare channels the Link Layer's event timing uses.
+//
+// The GRTC's SYSCOUNTER is a 52-bit counter that increments every
+// microsecond.  It runs from the 16 MHz clock while the high-frequency
+// clock is active and from the 32.768 kHz clock in the other power
+// modes, so its resolution is 1 us and its accuracy is the low-frequency
+// clock's (nRF54LM20A Product Specification, GRTC).  The low-frequency
+// clock the GRTC uses is its CLKCFG.CLKSEL choice, and the reset choice,
+// the system's LFCLK, is the 32.768 kHz RC oscillator until a program
+// starts the crystal: that oscillator is within 4.5 percent uncalibrated
+// and counted 0.25 to 0.31 percent slow on the DK, so `start` selects the
+// 32.768 kHz crystal (LFXO) for the GRTC itself.  The instance has
+// four SYSCOUNTER register sets, one for each interrupt group; the
+// application core in the Secure state uses index 2, as Nordic's
+// GRTC_IRQ_GROUP does, and the board gives the index.
+//
+// A reading takes SYSCOUNTERL first and SYSCOUNTERH after it.  SYSCOUNTERH
+// holds the upper 20 bits in bits 0 to 19, BUSY in bit 30 (the value is
+// not valid while it is set) and OVERFLOW in bit 31 (SYSCOUNTERL wrapped
+// after it was read, so the upper bits are one too high).  The reading
+// repeats until BUSY is clear, as the Product Specification's sample
+// code does.
+//
+// `start` sets MODE.SYSCOUNTEREN and writes 1 to SYSCOUNTER[n].ACTIVE,
+// which keeps the counter in the active state: a read then never waits
+// for the counter to wake from the sleep state the GRTC enters when it
+// is idle.  The low-frequency timer needs the 32.768 kHz clock, which
+// the GRTC requests from the clock control itself.  Erratum 30 (the GRTC
+// drifts in frequency at low temperature while the system uses HFINT)
+// holds on this part: a run below about 0 degrees C without the 32 MHz
+// crystal drifts, and Nordic's generic workaround is not applied here.
+//
+// The counter is the board's clock because it keeps counting through a
+// reset of the core: the delays and the tick counts are the counter's
+// reading, not time the delays have spent.
+//
+// The clock's operations are the clock's own methods, not an
+// implementation of embedded-hal-nv's `Timer`: they keep module state,
+// which is `[mutate]`, and a call through a trait-typed parameter is
+// charged the effects of every implementation in the program.  The
+// board's handle, `BoardTimer`, reaches these through the hooks.
+
+use core.rt
+
+// The registers the driver drives.  CC[n] is a compare channel: CCL and
+// CCH hold the 52-bit compare value, and CCEN.ACTIVE (bit 0) enables
+// the compare.  PUBLISH_COMPARE[n] connects the compare event to a DPPI
+// channel (CHIDX in bits 0 to 7, EN in bit 31), and INTENSET2 enables
+// the interrupts of group 2, bit n for COMPARE[n].
+pub peripheral type Nrf54Grtc
+    register TASKS_CAPTURE[12] at 0x0 stride 4 : u32
+    register TASKS_START at 0x60 : u32
+    register SUBSCRIBE_CAPTURE[12] at 0x80 stride 4 : u32
+    register EVENTS_COMPARE[12] at 0x100 stride 4 : u32
+    register PUBLISH_COMPARE[12] at 0x180 stride 4 : u32
+    register INTENSET2 at 0x324 : u32
+    register INTENCLR2 at 0x328 : u32
+    register MODE at 0x510 : u32
+    register CLKCFG at 0x718 : u32
+    register CC_CCL[12] at 0x520 stride 16 : u32
+    register CC_CCH[12] at 0x524 stride 16 : u32
+    register CC_CCEN[12] at 0x52C stride 16 : u32
+    register SYSCOUNTER_SYSCOUNTERL[4] at 0x720 stride 16 : u32
+    register SYSCOUNTER_SYSCOUNTERH[4] at 0x724 stride 16 : u32
+    register SYSCOUNTER_ACTIVE[4] at 0x728 stride 16 : u32
+    register STATUS_LFTIMER at 0x6B0 : u32
+
+// The SYSCOUNTER's bit in MODE.
+let MODE_SYSCOUNTEREN = 2
+
+// CLKCFG: CLKFASTDIV (bits 0 to 7, the divisor of the clock-out pin, left
+// at its reset value 1) and CLKSEL (bit 16, write only).  CLKSEL 0 is
+// the 32.768 kHz crystal, 1 the system's LFCLK, 2 the RC oscillator.  The
+// GRTC requests the crystal from the clock control itself, so nothing
+// else needs to have started it.
+let CLKCFG_FASTDIV_1 = 1
+let CLKCFG_CLKSEL_LFXO = 0
+
+// The SYSCOUNTERH fields.
+let SYSCOUNTERH_VALUE_MASK = 0xFFFFF
+let SYSCOUNTERH_BUSY = 0x40000000
+let SYSCOUNTERH_OVERFLOW = 0x80000000
+
+// The GRTC as the board's clock: the instance, and the SYSCOUNTER index
+// of the core's security state and interrupt group.
+pub @value
+struct Nrf54GrtcClock
+    grtc: Nrf54Grtc
+    index: Int
+
+impl Nrf54GrtcClock
+    // Selects the 32.768 kHz crystal as the GRTC's low-frequency clock
+    // (the selection cannot change once the GRTC is started, so it comes
+    // first), enables the SYSCOUNTER, keeps it active and starts the
+    // low-frequency timer, which requests that clock.  The counter reads as
+    // busy until that timer runs, and the timer starts only on its START
+    // task, which a cold start needs.  A counter already enabled, as it
+    // is after a reset that keeps the GRTC's registers, is left as it is.
+    // The START task is triggered only while the timer reports ready
+    // (STATUS.LFTIMER.READY).
+    @no_alloc
+    fn start(self) [hw]
+        self.grtc.clkcfg_write(CLKCFG_CLKSEL_LFXO | CLKCFG_FASTDIV_1)
+        if (self.grtc.mode_read() & MODE_SYSCOUNTEREN) != 0
+            return
+        self.grtc.mode_write(MODE_SYSCOUNTEREN)
+        self.grtc.syscounter_active_write(self.index, 1)
+        while (self.grtc.status_lftimer_read() & 1) == 0
+            pass
+        self.grtc.tasks_start_write(1)
+
+    // The SYSCOUNTER in microseconds, 52 bits.  Starts the counter if
+    // it is not running.  The read of SYSCOUNTERL is what asks the counter
+    // for a synchronised value, and SYSCOUNTERH says whether it has one,
+    // so the wait reads the pair until BUSY is clear.
+    @no_alloc
+    fn now_us(self) -> Int [hw]
+        self.start()
+        while self.busy_after_read()
+            pass
+        let low = self.grtc.syscounter_syscounterl_read(self.index) & 0xFFFFFFFF
+        let h = self.grtc.syscounter_syscounterh_read(self.index)
+        var high = h & SYSCOUNTERH_VALUE_MASK
+        if (h & SYSCOUNTERH_OVERFLOW) != 0
+            high = high - 1
+        int.shl(high, 32) | low
+
+    // Reads SYSCOUNTERL and then SYSCOUNTERH, and answers whether
+    // SYSCOUNTERH says the counter was busy.
+    @no_alloc
+    fn busy_after_read(self) -> Bool [hw]
+        let _low = self.grtc.syscounter_syscounterl_read(self.index)
+        (self.grtc.syscounter_syscounterh_read(self.index) & SYSCOUNTERH_BUSY) != 0
+
+    // Waits until the counter has advanced by `us` microseconds.
+    @no_alloc
+    fn delay_us(self, us: Int) [hw, mutate]
+        if us > 0
+            let end = self.now_us() + us
+            while self.now_us() < end
+                pass
+
+    @no_alloc
+    fn delay_ms(self, ms: Int) [hw, mutate]
+        self.delay_us(ms * 1000)
+
+    @no_alloc
+    fn ticks_ms(self) -> Int [hw, mutate]
+        self.now_us() / 1000
+
+    @no_alloc
+    fn ticks_us(self) -> Int [hw, mutate]
+        self.now_us()
+
+    // A deadline the clock spins out: the arm waits the interval and
+    // resolves the caller's Future with 0 before it returns, so the core
+    // does not sleep and `deadline_irqs` is 0, the true answer.
+    @no_alloc
+    fn after_us_arm(self, us: Int, f: Future) -> Int [hw, mutate]
+        self.delay_us(us)
+        core.rt.future_set(f, 0)
+        0
+
+    @no_alloc
+    fn deadline_disarm(self) -> Bool
+        false
+
+    @no_alloc
+    fn deadline_irqs(self) -> Int
+        0
+
+    // Arms compare channel `ch` for the counter value `at_us` (52 bits)
+    // and clears the channel's event.  The event is set when the counter
+    // reaches the value; a value already past is set at once, which
+    // CCEN.PASTCC (bit 1) reports.
+    @no_alloc
+    fn compare_set(self, ch: Int, at_us: Int) [hw]
+        self.grtc.events_compare_write(ch, 0)
+        self.grtc.cc_ccl_write(ch, at_us & 0xFFFFFFFF)
+        self.grtc.cc_cch_write(ch, int.shr_logical(at_us, 32) & SYSCOUNTERH_VALUE_MASK)
+        self.grtc.cc_ccen_write(ch, 1)
+
+    // Whether channel `ch`'s compare event has been set.
+    @no_alloc
+    fn compare_fired(self, ch: Int) -> Bool [hw]
+        self.grtc.events_compare_read(ch) != 0
+
+    // Disables channel `ch`'s compare and clears its event.
+    @no_alloc
+    fn compare_clear(self, ch: Int) [hw]
+        self.grtc.cc_ccen_write(ch, 0)
+        self.grtc.events_compare_write(ch, 0)
+
+    // Connects channel `ch`'s compare event to DPPI channel `dppi_ch`
+    // of the GRTC's domain.
+    @no_alloc
+    fn compare_publish(self, ch: Int, dppi_ch: Int) [hw]
+        self.grtc.publish_compare_write(ch, int.shl(1, 31) | dppi_ch)
+
+    // Makes capture channel `ch` copy the SYSCOUNTER into CC[ch] when
+    // DPPI channel `dppi_ch` of the GRTC's domain pulses.  A capture
+    // needs the counter active, which `start` keeps it.
+    @no_alloc
+    fn capture_on(self, ch: Int, dppi_ch: Int) [hw]
+        self.grtc.subscribe_capture_write(ch, int.shl(1, 31) | dppi_ch)
+
+    // The 52-bit value capture channel `ch` last copied.
+    @no_alloc
+    fn captured(self, ch: Int) -> Int [hw]
+        let low = self.grtc.cc_ccl_read(ch) & 0xFFFFFFFF
+        let high = self.grtc.cc_cch_read(ch) & SYSCOUNTERH_VALUE_MASK
+        int.shl(high, 32) | low

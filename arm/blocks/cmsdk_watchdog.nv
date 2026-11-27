@@ -1,0 +1,118 @@
+// cmsdk_watchdog: the Arm CMSDK APB watchdog of the MPS2 machines QEMU
+// emulates, behind `hal.watchdog`.
+//
+// The register map is the CMSDK's (Arm Cortex-M System Design Kit
+// Technical Reference Manual, DDI 0479, the APB watchdog), which is the
+// SP805's (ARM Watchdog Module Technical Reference Manual, DDI 0270)
+// and which QEMU's cmsdk-apb-watchdog model follows:
+//
+//   - WDOGLOAD (+0x000): the count the counter starts from; a write
+//     restarts the count from it;
+//   - WDOGVALUE (+0x004): the counter, read only;
+//   - WDOGCONTROL (+0x008): bit 0 INTEN, which runs the counter and
+//     raises the interrupt, bit 1 RESEN, which lets the second expiry
+//     reset the system;
+//   - WDOGINTCLR (+0x00C): a write clears the interrupt and restarts the
+//     count from WDOGLOAD;
+//   - WDOGLOCK (+0xC00): writing 0x1ACCE551 opens the other registers to
+//     writes, any other value closes them.
+//
+// The counter counts WDOGCLK down from WDOGLOAD.  At 0 it raises the
+// interrupt and starts again from WDOGLOAD; at 0 a second time with the
+// interrupt still raised, it resets the system.  So the reset comes two
+// counts after the last feed, and the driver loads half the timeout.
+// On the MPS2 machines WDOGCLK is the board clock (25 MHz on the AN386,
+// 20 MHz on the AN505), so the longest timeout is 2 x 0xFFFFFFFF
+// counts, 343 s at 25 MHz and 429 s at 20 MHz, in steps of 2/25 µs or
+// 1/10 µs.  The machine wires the interrupt to the core's NMI, whose
+// default handler waits, so a program that stops feeding stops at half
+// the timeout and is reset at the timeout.  An emulated clock has no
+// tolerance: QEMU counts the board clock exactly.
+//
+// The watchdog can be stopped: clearing INTEN stops the counter.
+//
+// Kept from Zephyr's wdt_cmsdk_apb.c (drivers/watchdog): the registers
+// are closed with WDOGLOCK between operations, and each operation opens
+// them first, so a stray write from a program gone wrong cannot stop the
+// watchdog.
+
+// The registers and bits.
+let WDOG_LOAD = 0x000
+let WDOG_CONTROL = 0x008
+let WDOG_INTCLR = 0x00C
+let WDOG_LOCK = 0xC00
+let WDOG_INTEN = 1
+let WDOG_RESEN = 2
+let WDOG_UNLOCK_KEY = 0x1ACCE551
+
+// The watchdog at `base`, counting a clock of `clock_hz`.
+pub @value
+struct CmsdkWatchdog
+    base: Int
+    clock_hz: Int
+
+// The watchdog's operations carry the names of embedded-hal-nv's
+// `Watchdog`; `hal.watchdog` reaches them through the board's
+// `@hal(watchdog)` function.
+impl CmsdkWatchdog
+    // Starts the watchdog, or sets a new timeout on a running one, so
+    // the system resets `timeout_ms` after the last feed.  A timeout of
+    // 0 or less, or past the longest the 32-bit count holds, is refused.
+    @no_alloc
+    fn start(self, timeout_ms: Int) -> Bool [hw]
+        if timeout_ms <= 0 or timeout_ms > 0xFFFFFFFF / cmsdk_wdog_counts_per_ms(self.clock_hz)
+            return false
+        cmsdk_wdog_open(self.base)
+        hw.mmio_write(self.base + WDOG_LOAD, 32, timeout_ms * cmsdk_wdog_counts_per_ms(self.clock_hz))
+        hw.mmio_write(self.base + WDOG_INTCLR, 32, 1)
+        hw.mmio_write(self.base + WDOG_CONTROL, 32, WDOG_INTEN | WDOG_RESEN)
+        cmsdk_wdog_close(self.base)
+        true
+
+    // Restarts the count from WDOGLOAD and clears an expiry already
+    // raised.
+    @no_alloc
+    fn feed(self) [hw]
+        cmsdk_wdog_open(self.base)
+        hw.mmio_write(self.base + WDOG_INTCLR, 32, 1)
+        cmsdk_wdog_close(self.base)
+
+    // The timeout WDOGLOAD holds, two counts at the board clock, in
+    // whole milliseconds; 0 while the counter is stopped.
+    @no_alloc
+    fn timeout_ms(self) -> Int [hw]
+        if (hw.mmio_read(self.base + WDOG_CONTROL, 32) & WDOG_INTEN) == 0
+            return 0
+        hw.mmio_read(self.base + WDOG_LOAD, 32) / cmsdk_wdog_counts_per_ms(self.clock_hz)
+
+    @no_alloc
+    fn can_stop(self) -> Bool [hw]
+        true
+
+    // Stops the counter and takes the reset away.  QEMU 8.2's model goes
+    // on counting with INTEN clear, and a second expiry while stopped
+    // latches a reset that the next start releases (seen on the bench),
+    // so the stop also loads the longest count, which puts that expiry
+    // 343 s away there; on the hardware the counter stands still.
+    @no_alloc
+    fn stop(self) -> Bool [hw]
+        cmsdk_wdog_open(self.base)
+        hw.mmio_write(self.base + WDOG_CONTROL, 32, 0)
+        hw.mmio_write(self.base + WDOG_LOAD, 32, 0xFFFFFFFF)
+        hw.mmio_write(self.base + WDOG_INTCLR, 32, 1)
+        cmsdk_wdog_close(self.base)
+        true
+
+// The counts WDOGLOAD holds for one millisecond of timeout: half a
+// millisecond of the clock, since the reset comes at the second expiry.
+@no_alloc
+fn cmsdk_wdog_counts_per_ms(clock_hz: Int) -> Int
+    clock_hz / 2000
+
+@no_alloc
+fn cmsdk_wdog_open(base: Int)
+    hw.mmio_write(base + WDOG_LOCK, 32, WDOG_UNLOCK_KEY)
+
+@no_alloc
+fn cmsdk_wdog_close(base: Int)
+    hw.mmio_write(base + WDOG_LOCK, 32, 0)

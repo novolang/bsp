@@ -1,0 +1,174 @@
+// nvmc_probe — the block device on the nRF52832-DK's flash, exercised
+// through `hal.block`, with one line per result for tests/nvmc.sh to
+// check.
+//
+// Block 7 carries a counter across resets: the probe reads it, prints
+// it, and writes it back one higher, so two boots with a reset between
+// them print two consecutive numbers.  Block 6 is erased, written and
+// read back.  Blocks 0 to 5 are not touched.  A novofs volume on the
+// device, such as sensorhub's, spans all eight blocks, so the suite
+// saves those two blocks' pages before the run and writes them back
+// after it, and the volume keeps its records.  Last, the driver itself is asked about
+// two regions the board does not have: one that does not start on a
+// page, and one that runs past the end of the flash, each of which
+// holds no block.
+
+use core.rt
+use nrf_nvmc
+
+// The magic word that marks block 7 as written by this probe.
+const MAGIC = 0x4E564D43
+
+// The NVMC, for the two regions built here; the board's own
+// declaration is visible to its src/bsp.nv only.
+peripheral NVMC_PROBE at 0x4001E000
+    register READY at 0x400 : u32
+    register CONFIG at 0x504 : u32
+    register ERASEPAGE at 0x508 : u32
+
+// The core's cycle counter (Arm v7-M DWT), switched on through DEMCR.
+const DEMCR = 0xE000EDFC
+const DWT_CTRL = 0xE0001000
+const DWT_CYCCNT = 0xE0001004
+
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+
+fn cycles() -> Int [hw]
+    hw.mem_write32(DEMCR, hw.mem_read32(DEMCR) | 0x1000000)
+    hw.mem_write32(DWT_CTRL, hw.mem_read32(DWT_CTRL) | 1)
+    hw.mem_read32(DWT_CYCCNT)
+
+fn word_at(off: Int) -> Int [hw]
+    hal.block.buf_get(off) + (hal.block.buf_get(off + 1) << 8)
+        + (hal.block.buf_get(off + 2) << 16) + (hal.block.buf_get(off + 3) << 24)
+
+fn set_word(off: Int, v: Int) [hw]
+    for i in 0..4
+        hal.block.buf_set(off + i, int.shr_logical(v, 8 * i) & 0xFF)
+
+// Arms one operation and answers what its Future resolved with.
+fn read_block(f: Future, b: Int) -> Int [hw, async]
+    let rc = hal.block.read_arm(b, f)
+    let v = core.rt.future_await(f)
+    if rc != v
+        return -100
+    v
+
+fn write_block(f: Future, b: Int) -> Int [hw, async]
+    let rc = hal.block.write_arm(b, f)
+    let v = core.rt.future_await(f)
+    if rc != v
+        return -100
+    v
+
+fn erase_block(f: Future, b: Int) -> Int [hw, async]
+    let rc = hal.block.erase_arm(b, f)
+    let v = core.rt.future_await(f)
+    if rc != v
+        return -100
+    v
+
+fn main() [hw, async, mutate]
+    bsp.board.init()
+    hal.uart.write("nvmc probe\n")
+    let n = hal.block.count()
+    line("count=", n)
+    line("size=", hal.block.size())
+
+    let f = core.rt.future_new()
+    line("read -1=", read_block(f, -1))
+    line("read count=", read_block(f, n))
+    line("write count=", write_block(f, n))
+    line("erase count=", erase_block(f, n))
+
+    // The counter in block 7.
+    line("read 7=", read_block(f, 7))
+    var counter = 0
+    if word_at(0) == MAGIC
+        counter = word_at(4)
+        line("counter found=", counter)
+    else
+        hal.uart.write("counter found=none\n")
+    set_word(0, MAGIC)
+    set_word(4, counter + 1)
+    line("write 7=", write_block(f, 7))
+
+    // Block 6: erase, check every byte reads 0xFF, write a pattern,
+    // read it back through a cleared buffer.
+    let t0 = cycles()
+    line("erase 6=", erase_block(f, 6))
+    let t1 = cycles()
+    line("erase cycles=", (t1 - t0) & 0xFFFFFFFF)
+    line("read 6 after erase=", read_block(f, 6))
+    var erased = 0
+    for i in 0..hal.block.size()
+        if hal.block.buf_get(i) == 0xFF
+            erased = erased + 1
+    line("bytes reading 0xFF=", erased)
+    for i in 0..hal.block.size()
+        hal.block.buf_set(i, (i * 7 + 3) & 0xFF)
+    let t2 = cycles()
+    line("write 6=", write_block(f, 6))
+    let t3 = cycles()
+    line("write cycles=", (t3 - t2) & 0xFFFFFFFF)
+    for i in 0..hal.block.size()
+        hal.block.buf_set(i, 0)
+    line("read 6=", read_block(f, 6))
+    var matched = 0
+    for i in 0..hal.block.size()
+        if hal.block.buf_get(i) == ((i * 7 + 3) & 0xFF)
+            matched = matched + 1
+    line("bytes read back=", matched)
+    line("irqs=", hal.block.irq_count())
+    line("disarm=", if hal.block.disarm() then 1 else 0)
+
+    // Regions the driver refuses, read through the driver.
+    let misaligned = NrfNvmc { nvmc: NrfNvmcRegs.of(NVMC_PROBE), base: 0x78100, size: 0x1000 }
+    line("misaligned count=", misaligned.block_count())
+    line("misaligned size=", misaligned.block_size())
+    let beyond = NrfNvmc { nvmc: NrfNvmcRegs.of(NVMC_PROBE), base: 0x78000, size: 0x10000 }
+    line("beyond count=", beyond.block_count())
+
+    // The driver's own methods, on block 6's page: its erase size and
+    // write granularity, an erase, a write, a second write clearing
+    // more bits, and what it refuses, each by its name.
+    let d = NrfNvmc { nvmc: NrfNvmcRegs.of(NVMC_PROBE), base: 0x78000, size: 0x8000 }
+    let p6 = 0x78000 + 6 * 4096
+    line("erase size=", d.erase_size())
+    line("write size=", d.write_size())
+    // The same driver on another region, as hal.boot rebuilds it: one
+    // page at 0x70000, and block 6's page, outside it, refused before
+    // anything is erased.
+    let other = d.at_region(0x70000, 0x1000)
+    line("at_region erase size=", other.erase_size())
+    line("at_region outside=", other.erase(p6))
+    line("erase page 6=", d.erase(p6))
+    var buf: Vec[u8; 512] = Vec.new()
+    for i in 0..8
+        let _ = buf.push(((i * 7 + 3) & 0xFF) as u8)
+    line("write page 6=", d.write(p6, var buf))
+    buf.clear()
+    for i in 0..8
+        let _ = buf.push(((i * 7 + 3) & 0xA5) as u8)
+    line("write page 6 again=", d.write(p6, var buf))
+    buf.clear()
+    for i in 0..8
+        let _ = buf.push(0xFF as u8)
+    line("sets bits=", d.write(p6, var buf))
+    line("misaligned erase=", d.erase(p6 + 4))
+    line("misaligned write=", d.write(p6 + 1, var buf))
+    let _ = buf.push(0xFF as u8)
+    line("misaligned length=", d.write(p6, var buf))
+    line("outside erase=", d.erase(0x78000 - 4096))
+    line("outside write=", d.write(0x78000 + 0x8000 - 4, var buf))
+    line("misaligned region erase=", misaligned.erase(0x78000 + 0x100))
+    buf.clear()
+    for i in 0..6
+        let _ = buf.push(((i * 7 + 3) & 0xFF) as u8)
+    line("short write=", if d.write_block(6, var buf) then 1 else 0)
+    hal.uart.write("probe done\n")
+    loop
+        pass

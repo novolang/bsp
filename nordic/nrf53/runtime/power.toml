@@ -1,0 +1,118 @@
+# power.toml of the nRF53 family runtime (nRF5340-DK, application core): the
+# currents of the chip's states, each row with the table it was read from,
+# and a row for each driver type of the family.  `novo power` reads it
+# (docs/stdlib/power.md#the-tables); a row without a `source` is refused.
+#
+# The rows are the nRF5340 Product Specification's, "Electrical
+# specification, Current consumption", read on docs.nordicsemi.com on
+# 2026-11-19, 2026-11-20 and 2026-11-22 (planning/POWER-MANAGEMENT.md,
+# section 2.2).  The specification's conditions are VDD 3 V, 25 degrees C and
+# the DC/DC regulator, and a row names the LDO where it has one.
+#
+# The family runtime runs on the LDO unless the manifest says `[power] dcdc =
+# true`.  A state named without its `_dcdc` or `_ldo` suffix stands for the
+# pair of rows, and the manifest's regulator picks one
+# (docs/stdlib/power.md#the-tables).
+#
+# A row is a current in microamperes.  The rows are added: a duty row is
+# added to the rest, as planning/POWER-MANAGEMENT.md section 4.5 adds them.
+
+[chip]
+name  = "nRF5340"
+spec  = "nRF5340 Product Specification, Electrical specification, Current consumption"
+# The state of an image that rests with every stated driver suspended; a pair
+# of rows, so the regulator of the image picks one.
+floor = "sleep_idle"
+
+[state.sleep_idle_dcdc]
+ua     = 1.3
+source = "Sleep, ION_IDLE1: System ON idle, wake on any event, DC/DC"
+
+[state.sleep_idle_ldo]
+ua     = 3.3
+source = "Sleep, ION_IDLE1,LDO: System ON idle, wake on any event, LDO"
+
+[state.sleep_rtc_lfxo]
+ua     = 1.5
+source = "Sleep, ION_IDLE6: System ON idle, wake on the RTC on the LFXO"
+
+[state.sleep_rtc_lfrc]
+ua     = 2.1
+source = "Sleep, ION_IDLE9: System ON idle, wake on the RTC on the LFRC"
+
+[state.sleep_gpiote_lowlatency]
+ua     = 48
+source = "Sleep, ION_IDLE4: System ON idle, wake on GPIOTE, low-latency mode"
+
+[state.sleep_gpiote_lowpower]
+ua     = 1.3
+source = "Sleep, ION_IDLE4_LP: System ON idle, wake on GPIOTE, low-power mode"
+
+[state.uarte_rx_idle_hfint]
+ua     = 645
+source = "UARTE, IUARTE,IDLE0: receiver idle and started, without the crystal"
+
+[state.uarte_rx_idle_hfxo]
+ua     = 840
+source = "UARTE, IUARTE,IDLE1: receiver idle and started, with the crystal"
+
+[state.spim_2mbps_hfint]
+ua     = 935
+source = "SPIM, ISPIM0: 2 Mbps on the internal oscillator"
+
+[state.spim_2mbps_hfxo]
+ua     = 1145
+source = "SPIM, ISPIM1: 2 Mbps on the crystal"
+
+[state.twim_100kbps_hfint]
+ua     = 965
+source = "TWIM, ITWIM0: 100 kbps on the internal oscillator"
+
+[state.twim_100kbps_hfxo]
+ua     = 1170
+source = "TWIM, ITWIM1: 100 kbps on the crystal"
+
+[state.saadc_task]
+ua     = 160
+source = "SAADC, ISAADC,TASK: sampling at 1 kHz from the RTC, internal oscillator, LFXO"
+
+# ── CPU running and the radio, DC/DC and LDO ──
+# Current consumption, Electrical specification, Application CPU running
+# (IAPPCPU*) and RADIO transmitting/receiving (IRADIO_*), read on 2026-11-22.
+# The application core's one pair is at 128 MHz on the internal oscillator;
+# the runtime's core runs at 64 MHz, for which the specification has the DC/DC
+# row IAPPCPU5 (3.3 mA) and no LDO row.
+[state.cpu_run_hfint128_flash_dcdc]
+ua     = 7800
+source = "Application CPU running, IAPPCPU4: CoreMark from flash, HFINT128M, DC/DC"
+
+[state.cpu_run_hfint128_flash_ldo]
+ua     = 15500
+source = "Application CPU running, IAPPCPU0: CoreMark from flash, regulator = LDO, HFINT128M"
+
+[state.radio_tx_0dbm_dcdc]
+ua     = 4100
+source = "RADIO transmitting, IRADIO_TX1: 0 dBm, 1 Mbps BLE, HFXO64M, DC/DC"
+
+[state.radio_tx_0dbm_ldo]
+ua     = 9700
+source = "RADIO transmitting, IRADIO_TX3: 0 dBm, 1 Mbps BLE, HFXO64M, regulator = LDO"
+
+[state.radio_rx_dcdc]
+ua     = 3700
+source = "RADIO receiving, IRADIO_RX0: 1 Mbps BLE, HFXO64M, DC/DC"
+
+[state.radio_rx_ldo]
+ua     = 8000
+source = "RADIO receiving, IRADIO_RX1: 1 Mbps BLE, HFXO64M, regulator = LDO"
+
+# ── the drivers of the family ──
+# `blocks` are the resources an image that reaches an opaque driver cannot
+# release; `[]` says the family knows the driver needs none.
+
+# The console's UARTE, `NrfSerial`, states its own facts (it pins the
+# crystal while its receiver runs), so it has no row here.
+
+# Registers and ports: no clock of their own.
+[driver.NrfGpio]
+blocks = []

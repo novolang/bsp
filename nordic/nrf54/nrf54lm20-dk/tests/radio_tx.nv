@@ -1,0 +1,268 @@
+// radio_tx — the nRF54LM20 DK transmits a raw advertising-channel
+// packet at a GRTC compare time, through the DPPI path, and reports
+// the timing it measured.
+//
+// The packet is an ADV_NONCONN_IND from the static random address
+// EF:54:01:C0:DE:51 with the flags AD structure and the complete local
+// name "NOVO-C0".  A scanner in range lists the address with that name
+// when the packet's access address, whitening and CRC are right.
+//
+// The path.  A GRTC compare event (PERI domain) is published to DPPIC20
+// channel 0, carried by PPIB21 and PPIB11 (bridge channel 0, so DPPI
+// channel 0 on both sides, erratum 26) to DPPIC10 channel 0 of the RADIO
+// domain, where it triggers the radio's TXEN task and captures TIMER10.
+// The radio's READY, ADDRESS and END events are published to DPPIC10
+// channels 1 to 3 and captured by TIMER10 too, which counts at 32 MHz.
+// The ADDRESS event also crosses back to the GRTC through bridge channel
+// 2 and is captured by GRTC capture channel 1, which gives the time of
+// the first bit after the access address in the GRTC's own microseconds.
+//
+// For each of the advertising channels the probe sends REPEATS packets
+// and prints, per channel, the smallest and largest of:
+//
+//   compare->ready   TIMER10 ticks from the compare event to READY
+//   compare->address the same, to the end of the access address
+//   compare->end     the same, to the end of the CRC
+//   grtc error       the GRTC time of the ADDRESS event, less the compare
+//                    time, in microseconds
+//
+// Then one more packet with the END interrupt enabled reports the
+// entry latency of the interrupt: the TIMER10 ticks from the END
+// event's capture to the capture the first line of the handler takes.
+//
+// The probe prints one `label=value` line each, for tests/run.sh.
+
+use core.rt
+use nrf54_grtc
+use nrf54_dppic
+use nrf54_radio
+
+let REPEATS = 24
+
+// The packet: S0, LENGTH, AdvA, then the AD structures.
+static PDU : [u8; 40]
+
+fn grtc() -> Nrf54GrtcClock
+    Nrf54GrtcClock { grtc: Nrf54Grtc { base: 0x500E2000 }, index: 2 }
+
+fn radio() -> Nrf54RadioBle
+    Nrf54RadioBle { radio: Nrf54Radio { base: 0x5008A000 } }
+
+fn timer() -> Nrf54Timer
+    Nrf54Timer { base: 0x50085000 }
+
+fn dppic10() -> Nrf54Dppic
+    Nrf54Dppic { base: 0x50082000 }
+
+fn dppic20() -> Nrf54Dppic
+    Nrf54Dppic { base: 0x500C2000 }
+
+fn ppib11() -> Nrf54Ppib
+    Nrf54Ppib { base: 0x50084000 }
+
+fn ppib21() -> Nrf54Ppib
+    Nrf54Ppib { base: 0x500C4000 }
+
+// CLOCK's registers the probe waits on, and the interrupt state.
+let CLOCK_EVENTS_XOTUNED = 0x5010E110
+let RADIO_IRQ = 138
+
+// The handler's results, in a cell the handler and the program reach through
+// memory accesses the compiler does not fold: word 0 is the number of
+// times the handler ran, word 1 the TIMER10 ticks it measured.
+static ISR_CELL : [u8; 8]
+
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+    hal.timer.delay_ms(10)
+
+fn put(i: Int, b: Int) [hw]
+    hw.mem_write8(addr_of(PDU) + i, b)
+
+// ADV_NONCONN_IND, TxAdd = 1, from EF:54:01:C0:DE:51: header, AdvA
+// (little-endian), flags, name.  Answers the PDU's total length.
+fn build_pdu() -> Int [hw]
+    put(0, 0x42)
+    put(1, 18)
+    put(2, 0x51)
+    put(3, 0xDE)
+    put(4, 0xC0)
+    put(5, 0x01)
+    put(6, 0x54)
+    put(7, 0xEF)
+    put(8, 2)
+    put(9, 1)
+    put(10, 6)
+    put(11, 8)
+    put(12, 9)
+    put(13, 'N')
+    put(14, 'O')
+    put(15, 'V')
+    put(16, 'O')
+    put(17, '-')
+    put(18, 'C')
+    put(19, '0')
+    20
+
+// The RADIO's END interrupt: the handler's first line captures TIMER10,
+// and the difference from the capture the END event made is the
+// interrupt's entry latency in 32 MHz ticks.  The handler disables the
+// interrupt, which stops it from firing again.
+@isr(RADIO_0)
+fn radio_isr() [hw, mutate]
+    let t = timer().now(5)
+    hw.mem_write32(addr_of(ISR_CELL) + 4, t - timer().value(3))
+    hw.mem_write32(addr_of(ISR_CELL), hw.mem_read32(addr_of(ISR_CELL)) + 1)
+    radio().radio.intenclr00_write(INT_END)
+
+// The channels of the path, set up once.
+fn wire() [hw]
+    let g = grtc()
+    let r = radio()
+    let t = timer()
+    // GRTC compare 0 -> DPPIC20 ch 0 -> PPIB21 ch 0 -> PPIB11 ch 0 ->
+    // DPPIC10 ch 0 -> RADIO TXEN, TIMER10 capture 0.
+    g.compare_publish(0, 0)
+    dppic20().enable(0)
+    ppib21().send(0)
+    ppib11().receive(0)
+    dppic10().enable(0)
+    r.radio.subscribe_txen_write(nrf54_dppic.dppi_link(0))
+    t.capture_on(0, 0)
+    // RADIO READY, ADDRESS, END -> DPPIC10 ch 1, 2, 3 -> TIMER10
+    // capture 1, 2, 3.
+    r.radio.publish_ready_write(nrf54_dppic.dppi_link(1))
+    r.radio.publish_address_write(nrf54_dppic.dppi_link(2))
+    r.radio.publish_end_write(nrf54_dppic.dppi_link(3))
+    t.capture_on(1, 1)
+    t.capture_on(2, 2)
+    t.capture_on(3, 3)
+    dppic10().enable(1)
+    dppic10().enable(2)
+    dppic10().enable(3)
+    // ADDRESS -> PPIB11 ch 2 -> PPIB21 ch 2 -> DPPIC20 ch 2 -> GRTC
+    // capture 1.
+    ppib11().send(2)
+    ppib21().receive(2)
+    dppic20().enable(2)
+    g.capture_on(1, 2)
+
+fn wait_xo_tuned() [hw]
+    var spins = 0
+    while hw.mmio_read(CLOCK_EVENTS_XOTUNED, 32) == 0 and spins < 20000000
+        spins = spins + 1
+
+// One packet on channel `ch`, sent at the GRTC time `delay_us` from
+// now.  Answers the compare time.
+fn send(ch: Int, delay_us: Int) -> Int [hw]
+    let g = grtc()
+    let r = radio()
+    r.set_channel(ch)
+    r.set_packet(addr_of(PDU))
+    r.clear_events()
+    r.radio.shorts_write(SHORT_READY_START | SHORT_PHYEND_DISABLE)
+    r.begin()
+    let at = g.now_us() + delay_us
+    g.compare_set(0, at)
+    at
+
+fn main() [hw, mutate]
+    bsp.board.init()
+    hal.uart.write("radio_tx start\n")
+    hw.mem_write32(0xE000EDFC, hw.mem_read32(0xE000EDFC) | 0x1000000)
+    hw.mem_write32(0xE0001000, hw.mem_read32(0xE0001000) | 1)
+    let r = radio()
+    let t = timer()
+    let g = grtc()
+    g.start()
+    // The 32 MHz crystal, PLL first (erratum 39), tuned for the radio.
+    hw.mmio_write(0x5010E110, 32, 0)
+    hw.mmio_write(0x5010E008, 32, 1)
+    hw.mmio_write(0x5010E000, 32, 1)
+    wait_xo_tuned()
+    line("xotuned=", hw.mmio_read(CLOCK_EVENTS_XOTUNED, 32))
+    r.configure_1m(ADV_ACCESS_ADDRESS, ADV_CRC_INIT, 37)
+    let n = build_pdu()
+    line("pdu bytes=", n)
+    t.init(0)
+    t.start()
+    wire()
+
+
+    var min_ready = 1000000000
+    var max_ready = 0
+    var min_addr = 1000000000
+    var max_addr = 0
+    var min_end = 1000000000
+    var max_end = 0
+    var min_err = 1000000000
+    var max_err = -1000000000
+    var sent37 = 0
+    var sent38 = 0
+    var sent39 = 0
+    for ch in 37..40
+        for _i in 0..REPEATS
+            let at = send(ch, 3000)
+            let done = r.wait_disabled()
+            r.end()
+            if done
+                let c0 = t.value(0)
+                let ready = (t.value(1) - c0) & 0xFFFFFFFF
+                let addr = (t.value(2) - c0) & 0xFFFFFFFF
+                let end = (t.value(3) - c0) & 0xFFFFFFFF
+                let err = g.captured(1) - at
+                if ready < min_ready
+                    min_ready = ready
+                if ready > max_ready
+                    max_ready = ready
+                if addr < min_addr
+                    min_addr = addr
+                if addr > max_addr
+                    max_addr = addr
+                if end < min_end
+                    min_end = end
+                if end > max_end
+                    max_end = end
+                if err < min_err
+                    min_err = err
+                if err > max_err
+                    max_err = err
+                if ch == 37
+                    sent37 = sent37 + 1
+                else if ch == 38
+                    sent38 = sent38 + 1
+                else
+                    sent39 = sent39 + 1
+            g.compare_clear(0)
+            hal.timer.delay_ms(5)
+
+    // The interrupt latency: one more packet with the END interrupt on.
+    nrf54_radio.nvic_enable_line(RADIO_IRQ, 0)
+    let _at = send(37, 3000)
+    r.radio.intenset00_write(INT_END)
+    let _done = r.wait_disabled()
+    r.end()
+    hal.timer.delay_ms(5)
+    while true
+        line("sent37=", sent37)
+        line("sent38=", sent38)
+        line("sent39=", sent39)
+        line("compare->ready ticks min=", min_ready)
+        line("compare->ready ticks max=", max_ready)
+        line("compare->address ticks min=", min_addr)
+        line("compare->address ticks max=", max_addr)
+        line("compare->end ticks min=", min_end)
+        line("compare->end ticks max=", max_end)
+        line("grtc error us min=", min_err)
+        line("grtc error us max=", max_err)
+        line("isr taken=", hw.mem_read32(addr_of(ISR_CELL)))
+        line("isr entry ticks=", hw.mem_read32(addr_of(ISR_CELL) + 4))
+        line("radio_tx done", 0)
+        hal.timer.delay_ms(1000)
+        // Repeat an advertisement every second so a scanner started
+        // later still sees one.
+        let _x = send(37, 3000)
+        let _y = r.wait_disabled()
+        r.end()

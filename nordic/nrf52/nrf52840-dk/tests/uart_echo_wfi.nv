@@ -1,0 +1,39 @@
+// uart_echo_wfi: the UART echo probe of the async yardstick, the
+// interrupt form.
+//
+// Every byte the host sends on UARTE0 is sent back. The task arms a read
+// (`hal.uart.rx_arm`), parks on the Future, and the core halts in `wfi`
+// until the receive interrupt resolves it; the next read is armed before
+// the byte just received is written, because the receiver holds one byte.
+// tests/uart_echo.sh builds this with --hci-uart=physical, times a burst
+// from the host and reads the scheduler's idle counters to say how much of
+// the burst the core spent awake.
+//
+// The task makes one Future and sets it back to pending with
+// `core.rt.future_reset` before each arm, so a byte allocates nothing and
+// the task keeps the default of `@no_alloc`. A Future made for each arm
+// costs an allocation and a release a byte, 11 microseconds of the 46 at
+// 1 Mbaud (docs/perf/async-yardstick-2026-11-14.md, "Where the per-byte
+// cost of the interrupt form goes").
+//
+// tests/uart_echo.sh replaces the line `const BAUD = ...` below for the
+// rate under test.
+
+use core.rt
+
+const BAUD = 115200
+
+var g_rx = core.rt.future_new()
+
+fn echo() [hw, async, mutate]
+    hal.uart.init(BAUD)
+    let _first = hal.uart.rx_arm(g_rx)
+    loop
+        let b = core.rt.future_await(g_rx)
+        core.rt.future_reset(g_rx)
+        let _next = hal.uart.rx_arm(g_rx)
+        hal.uart.write_byte(b)
+
+fn main() [hw, async, mutate]
+    core.rt.spawn(echo)
+    core.rt.run()

@@ -1,0 +1,16 @@
+# The family runtime of Nordic's nRF51, the nRF51822's.  Each board's
+# manifest (pca10001, microbit) names this directory with `[bsp]
+# runtime`.
+#
+# runtime_contract is the version of the family-runtime contract these
+# files were written for (docs/embedded/runtime-contract.md); a
+# toolchain that speaks another version refuses them.  processor is the
+# processor table's name for the core, and must be the board's.
+#
+# The nRF51's Cortex-M0 has no SysTick, so the scheduler ticks on
+# TIMER1.  The impl of ChipRuntime in startup.nv overrides the chip
+# tick's two methods, which makes the build define NOVO_RT_CHIP_TICK, so
+# this file names no `tick`.
+[runtime]
+runtime_contract = 1
+processor        = "cortex_m0"

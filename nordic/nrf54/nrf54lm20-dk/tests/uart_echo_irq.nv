@@ -1,0 +1,72 @@
+// uart_echo_irq — the interrupt form of the VCOM0 echo, with the count of
+// the UARTE30 handler's entries.
+//
+// Every byte the host sends is sent back.  The task arms a read
+// (`hal.uart.rx_arm`), parks on the Future, and the core halts in `wfi`
+// until the receive interrupt resolves it; the next read is armed before
+// the byte just received is written, because the receiver holds one byte.
+// The task makes one Future and sets it back to pending with
+// `core.rt.future_reset` before each arm, so a byte allocates nothing.
+//
+// After BURST bytes the task reports, on RTT and every second from then
+// on, so that a reader which attaches late sees the line:
+//
+//   echoed=<bytes>            bytes sent back
+//   us=<n>                    microseconds from the first byte received to the last sent back
+//   entries=<n>               entries of the UARTE30 handler (`hal.uart.rx_irq_count`)
+//   entries per 1000 bytes=<n>
+//
+// A stream that arrives back to back has a byte waiting in the receive
+// FIFO whenever the handler restarts the receiver.  A handler that
+// restarts the receiver before it switches the interrupt off is entered
+// a second time for that byte, with nothing armed: 2000 entries per
+// 1000 bytes.  tests/run.sh sends the burst (the host half is
+// orbit/bsp/nordic/nrf52/nrf52840-dk/tests/uart_echo_host.py) at the rate
+// under test; it replaces the line `const BAUD = ...` below.  Built with
+// `--hci-uart=physical`, so `hal.uart.write` of a string goes to RTT.
+
+use core.rt
+
+const BAUD = 115200
+const BURST = 20000
+
+var g_rx = core.rt.future_new()
+
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+
+fn report(echoed: Int, us: Int) [hw, mutate]
+    let entries = hal.uart.rx_irq_count()
+    line("echoed=", echoed)
+    line("us=", us)
+    line("entries=", entries)
+    line("entries per 1000 bytes=", entries * 1000 / echoed)
+
+// The report builds its lines as strings after the burst, so the task
+// may allocate; the burst itself allocates nothing.
+@alloc_ok
+fn echo() [hw, async, mutate]
+    hal.uart.init(BAUD)
+    let _first = hal.uart.rx_arm(g_rx)
+    var n = 0
+    var t0 = 0
+    loop
+        let b = core.rt.future_await(g_rx)
+        core.rt.future_reset(g_rx)
+        if n == 0
+            t0 = hal.timer.ticks_us()
+        let _next = hal.uart.rx_arm(g_rx)
+        hal.uart.write_byte(b)
+        n = n + 1
+        if n == BURST
+            break
+    let us = hal.timer.ticks_us() - t0
+    loop
+        report(n, us)
+        hal.timer.delay_ms(1000)
+
+fn main() [hw, async, mutate]
+    core.rt.spawn(echo)
+    core.rt.run()

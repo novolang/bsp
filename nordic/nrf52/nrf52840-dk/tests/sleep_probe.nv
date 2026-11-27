@@ -1,0 +1,64 @@
+// sleep_probe: two tasks that sleep, for tests/sleep.sh to run with no
+// debugger attached.
+//
+// Task `second` sleeps 1000 ms, 50 times, and each time writes the byte 'S'
+// to UARTE0 (the J-Link's virtual COM port, which the host reads with its
+// own clock) and notes RTC0's count. RTC0 is started here, from the 32.768 kHz
+// crystal, and counts nothing else. Task `blink` sleeps 500 ms and toggles
+// LED1. What the host reads once a probe attaches again:
+//
+//   blinks     a module variable: wakes of `blink`
+//   seconds    a module variable: wakes of `second`
+//   CC[1]      RTC0's COUNTER at the first wake of `second`
+//   CC[2]      RTC0's COUNTER at the latest one
+//
+// RTC0 is 24 bits and 32768 counts a second, so the run must stay under
+// 512 s for the two readings to subtract.
+//
+// Built with `--hci-uart=physical`.
+
+use core.rt
+
+const RTC0 = 0x4000B000
+const BAUD = 115200
+
+// The wakes of `second`, after which it ends: the readings are then fixed
+// when the host takes them, and 50 s is under the 60 s the host watches.
+const SECONDS = 50
+
+var blinks = 0
+var seconds = 0
+
+fn second() [hw, time, mutate]
+    for _i in 0..SECONDS
+        core.rt.sleep_ms(1000)
+        let now = hw.mem_read32(RTC0 + 0x504)
+        // The readings are kept in RTC0's own CC[1] (the first) and CC[2]
+        // (the latest), which nothing compares, where a probe reads them
+        // as registers and the compiler cannot drop them as dead stores.
+        if seconds == 0
+            hw.mem_write32(RTC0 + 0x544, now)
+        hw.mem_write32(RTC0 + 0x548, now)
+        seconds = seconds + 1
+        hal.uart.write_byte(83)
+
+fn blink() [hw, time, mutate]
+    let led = bsp.board.led1()
+    hal.gpio.mode(led, 1)
+    loop
+        core.rt.sleep_ms(500)
+        blinks = blinks + 1
+        hal.gpio.set(led, blinks % 2)
+
+fn main() [hw, time, mutate]
+    bsp.board.init()
+    hal.uart.init(BAUD)
+    // RTC0 counts the crystal: start it, wait for it, start the RTC.
+    hal.clock.lf_start()
+    for _i in 0..4000000
+        if hal.clock.lf_started() != 0
+            break
+    hw.mem_write32(RTC0 + 0x000, 1)
+    core.rt.spawn(second)
+    core.rt.spawn(blink)
+    core.rt.run()

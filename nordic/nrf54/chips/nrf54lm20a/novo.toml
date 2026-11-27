@@ -1,0 +1,78 @@
+[package]
+name        = "bsp-chip-nrf54lm20a"
+version     = "0.1.0"
+# hand-edit description begin: what the chip is
+description = "The nRF54LM20A application core as a package: its registers and interrupt lines imported from the vendor's SVD file, with the clock and memory map written by hand, and the hooks of the drivers that serve it."
+license     = "Apache-2.0 AND BSD-3-Clause"
+stability   = "experimental"
+category    = "embedded"
+layer       = "host"
+tags        = ["bsp", "chip", "nordic", "nrf54lm20a", "cortex-m33"]
+repository  = "https://github.com/novolang/bsp"
+maintainers = ["novo-lang"]
+novo        = ">= 0.26.4"
+# hand-edit description end
+
+# `novo bsp import --chip` wrote this manifest; the blocks between
+# `hand-edit` lines are kept when it is regenerated.  The architecture,
+# the interrupt lines and the linker script come from the `bsp Nrf54lm20a`
+# declaration in src/chip.nv.
+[chip]
+# The vendor and family match this package's location in the BSP
+# catalogue, <vendor>/<family>/chips/<chip>/.
+vendor        = "nordic"
+family        = "nrf54"
+# The probe-rs chip name, passed as `probe-rs run --chip <chip>`.
+probe_chip    = "nRF54LM20A"
+# hand-edit sizes begin: the SVD does not give the memory sizes, the runtime budgets or the erase units
+# The version of the contract between this package and the toolchain that reads it.
+bsp_contract  = 1
+flash_bytes   = 2084864    # 2036 KB of RRAM
+ram_bytes     = 523264     # 511 KB: the top 1 KB holds the VPR saved context and the protected RAM
+rt_max_tasks  = 4
+rt_stack_size = 16384
+# `novo flash` reads each download back and writes it again when it
+# differs, up to three times, before it starts the image
+# (docs/manifest.md#bsp).
+flash_verify  = true
+# The family runtime: the start-up, SystemInit and the hooks, in a
+# directory of this vendor's tree rather than in the toolchain
+# (docs/embedded/runtime-contract.md).
+runtime       = "bsp-nordic:nrf54/runtime"
+# The directories of the drivers the family runtime uses and the
+# chip's src/chip.nv names: the chip's own `chip` directory, which holds the
+# module `nrf54_chip` (the facts of the chip that differ in the family),
+# the nRF54 GPIO, UARTE, GRTC and RRAMC drivers, and the Cortex-M
+# cycle-counter driver the runtime's timer is.
+blocks        = ["chip", "bsp-nordic:blocks", "bsp-arm:blocks", "bsp-nordic:nrf54/blocks"]
+
+# The GPIO ports the chip has, each a port number and the mask of the pins it
+# has (bit n for Pn.m): the pins a netlist may name, and the pins `--led` may take.
+ports = [[0, 0x3FF], [1, 0xFFFFFFFF], [2, 0x7FF]]
+
+# The erase units of the flash, each a size and a count: the default of a [flash]
+# table's `erase_units`.
+erase_units = [[0x200, 4072]]
+# hand-edit sizes end
+# hand-edit dependencies begin: the packages the chip's own modules use
+[dependencies]
+# The vendor's drivers and family runtime, read as `bsp-nordic:<path>` by `blocks` and `runtime`.
+bsp-nordic  = "^0.1.0"
+# The Cortex-M drivers the family runtime's timer uses (`bsp-arm:blocks`).
+bsp-arm     = "^0.1.0"
+# The traits a program names with `use embedded_hal`.  Their bodies
+# forward to the `hal.*` hooks, which this board supplies, and the
+# package implements them for the board's handles; a device build adds
+# it when the program uses the module.
+embedded-hal-nv = ">= 0.2.1, < 0.5.0"
+noble-radio = "^0.1.2"
+
+# The directories of these dependencies in the toolchain's own tree.  While
+# this package is read from the catalogue, a build reads them in the
+# registry's place; a copy in the dependency cache ignores the table
+# (docs/manifest.md#catalogue-table).
+[catalogue]
+bsp-nordic  = "../../.."
+bsp-arm     = "../../../../arm"
+noble-radio = "../../../../../noble-radio"
+# hand-edit dependencies end

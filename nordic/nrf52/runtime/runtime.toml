@@ -1,0 +1,33 @@
+# The family runtime of Nordic's nRF52, the nRF52832's and the
+# nRF52840's.  Each board's manifest names this directory with `[bsp]
+# runtime`.
+#
+# runtime_contract is the version of the family-runtime contract these
+# files were written for (docs/embedded/runtime-contract.md); a
+# toolchain that speaks another version refuses them.  processor is the
+# processor table's name for the core, and must be the board's.
+#
+# idle_timer = "chip" says the core's SysTick stops while it sleeps, so
+# the deadline of a sleep is kept by a timer that runs in sleep, RTC2
+# (startup.nv): the arch port calls the two functions startup.nv exports,
+# novo_chip_idle_start and novo_chip_idle_stop, when the idle task waits.
+#
+# The runtime has no C: its devices are novo-lang drivers each board
+# names with @hal, the nRF52840's USB device and the flash block device
+# among them, so it has no `drivers` key.
+[runtime]
+runtime_contract = 1
+processor        = "cortex_m4"
+idle_timer       = "chip"
+# The runtime defines novo_chip_idle_enter and novo_chip_idle_leave, which
+# a manifest's `[power] release_hfxo_at_idle = true` turns on: the idle
+# task stops the crystal for a window longer than the break-even
+# (docs/embedded/runtime-contract.md, item 6).
+power_idle       = true
+# The runtime enables the DC/DC converter in SystemInit when a manifest's
+# `[power] dcdc = true` says so; a build for a board whose runtime lacks the
+# key refuses `dcdc = true` by name (docs/manifest.md, the [power] table).
+# The converter is not measured on the nRF52840-DK and the nRF52832-DK: no board of
+# this family states `power_dcdc_default`, so an image with no `dcdc` key
+# stays on the LDO (docs/embedded/power.md).
+power_dcdc       = true

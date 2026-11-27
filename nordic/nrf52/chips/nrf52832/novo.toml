@@ -1,0 +1,79 @@
+[package]
+name        = "bsp-chip-nrf52832"
+version     = "0.1.0"
+# hand-edit description begin: what the chip is
+description = "The nrf52 chip as a package: its registers and interrupt lines imported from the vendor's SVD file, with the clock and memory map written by hand, and the hooks of the drivers that serve it."
+license     = "Apache-2.0 AND BSD-3-Clause"
+stability   = "experimental"
+category    = "embedded"
+layer       = "host"
+tags        = ["bsp", "chip", "nordic", "nrf52832", "cortex-m4"]
+repository  = "https://github.com/novolang/bsp"
+maintainers = ["novo-lang"]
+novo        = ">= 0.26.4"
+# hand-edit description end
+
+# `novo bsp import --chip` wrote this manifest; the blocks between
+# `hand-edit` lines are kept when it is regenerated.  The architecture,
+# the interrupt lines and the linker script come from the `bsp Nrf52832`
+# declaration in src/chip.nv.
+[chip]
+# The vendor and family match this package's location in the BSP
+# catalogue, <vendor>/<family>/chips/<chip>/.
+vendor        = "nordic"
+family        = "nrf52"
+# The probe-rs chip name, passed as `probe-rs run --chip <chip>`.
+probe_chip    = "nRF52832_xxAA"
+# hand-edit sizes begin: the SVD does not give the memory sizes, the runtime budgets or the erase units
+# The version of the contract between this package and the toolchain that reads it.
+bsp_contract  = 1
+# On-chip flash and RAM, in bytes.
+flash_bytes   = 524288     # 512 KB
+ram_bytes     = 65536      # 64 KB
+
+# Runtime sizing.  The build passes these to the embedded runtime as
+# -D flags.  RAM is 64 KB, and the stacks, the heap, the fixed RTT
+# buffers and .bss must fit in it together:
+#   3 x 4 KB stacks + 32 KB heap + about 3 KB of RTT buffers; the main
+#   stack takes the rest, 9 KB, which novofs 0.2.0's mounted volume
+#   needs (its deepest chain paints 4,864 bytes with the bench's own frame)
+#   + about 16 KB of .bss, which is close to 64 KB.
+# A program that needs more heap than this should build its responses in
+# fixed buffers rather than in growing lists.
+rt_max_tasks  = 3
+rt_stack_size = 4096
+rt_heap_size  = 32768
+# The directories of the drivers the family runtime uses and the
+# chip's src/chip.nv names: the nRF GPIO, UARTE, SAADC and TIMER
+# drivers among them.
+blocks        = ["bsp-nordic:blocks"]
+# The family runtime: the start-up, SystemInit and the C HAL, in a
+# directory of this vendor's tree rather than in the toolchain
+# (docs/embedded/runtime-contract.md).
+runtime       = "bsp-nordic:nrf52/runtime"
+
+# The GPIO ports the chip has, each a port number and the mask of the pins it
+# has (bit n for Pn.m): the pins a netlist may name, and the pins `--led` may take.
+ports = [[0, 0xFFFFFFFF]]
+
+# The erase units of the flash, each a size and a count: the default of a [flash]
+# table's `erase_units`.
+erase_units = [[0x1000, 128]]
+# hand-edit sizes end
+# hand-edit dependencies begin: the packages the chip's own modules use
+[dependencies]
+# The vendor's drivers and family runtime, read as `bsp-nordic:<path>` by `blocks` and `runtime`.
+bsp-nordic  = "^0.1.0"
+# The traits a program names with `use embedded_hal`.  Their bodies
+# forward to the `hal.*` hooks, which this board supplies, and the
+# package implements them for the board's handles; a device build adds
+# it when the program uses the module.
+embedded-hal-nv = ">= 0.2.0, < 0.5.0"
+
+# The directories of these dependencies in the toolchain's own tree.  While
+# this package is read from the catalogue, a build reads them in the
+# registry's place; a copy in the dependency cache ignores the table
+# (docs/manifest.md#catalogue-table).
+[catalogue]
+bsp-nordic  = "../../.."
+# hand-edit dependencies end

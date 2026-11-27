@@ -1,0 +1,27 @@
+// staged_slot — a program for the nRF52840-DK whose [flash] table (../novo.toml) stages
+// the update in the MX25R6435F: it prints the table as the build gives it to a program
+// and confirms itself, so tests/build/test_flash_staged_slot.sh can read what a
+// program sees and the bench can start it on trial.
+
+fn say_kv(name: Str, v: Int) [hw]
+    hal.uart.write(name)
+    hal.uart.write("=")
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+
+fn main() [hw, mutate]
+    bsp.board.init()
+    say_kv("slot a start", bsp.board.flash_slot_a_start())
+    say_kv("slot a bytes", bsp.board.flash_slot_a_bytes())
+    say_kv("slot b start", bsp.board.flash_slot_b_start())
+    say_kv("slot b bytes", bsp.board.flash_slot_b_bytes())
+    say_kv("staged start", bsp.board.flash_staged_start())
+    say_kv("staged bytes", bsp.board.flash_staged_bytes())
+    say_kv("backup start", bsp.board.flash_backup_start())
+    say_kv("backup bytes", bsp.board.flash_backup_bytes())
+    say_kv("window", bsp.board.flash_external_window())
+    say_kv("staged external", bsp.board.flash_staged_external())
+    say_kv("unit", hal.boot.unit_bytes(bsp.board.flash_slot_b_start()))
+    say_kv("confirm", hal.boot.confirm())
+    loop
+        pass

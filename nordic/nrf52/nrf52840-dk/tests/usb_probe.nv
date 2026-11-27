@@ -1,0 +1,248 @@
+// usb_probe — the nRF52840-DK's USB device, exercised through `hal.usb`,
+// with one line per result for tests/usb.sh to check.
+//
+// The probe asks the device what it answers before it is enabled,
+// enables it and reads back what the bring-up wrote, and attaches it.
+// With no cable in the DK's nRF USB connector there is no VBUS, and
+// `attach` leaves the device unconnected.  With the cable, the host
+// enumerates the device and Linux's btusb driver binds it as an HCI
+// controller, whose first commands (HCI_Reset, then the reads of the
+// controller's features and version) arrive on endpoint 0.  The probe
+// answers each with a Command Complete event on endpoint 1, success for
+// the reset and "unknown command" for the others: the kernel sends a
+// command only once the event of the one before has arrived, so a
+// second command proves the host read the first event.  Then the probe
+// echoes: tests/usb.sh takes the interface from btusb through usbfs and
+// writes a line to endpoint 2 OUT, and the probe sends what it read back
+// on endpoint 2 IN, where the host reads it.  The probe then writes a
+// packet to endpoint 2 IN that the host does not read: the write gives
+// up after its bound and answers false, and the host, reading endpoint
+// 2 IN later, finds no packet there and says so with a second line on
+// endpoint 2 OUT.  Last, the probe asks for packets
+// on endpoints the device does not have, and detaches.
+//
+// Each wait below polls, delays STEP_US between two polls, and ends
+// when the board's clock says its bound has passed.
+
+use core.rt
+use nrf_usbd
+
+// The registers the probe reads back: the USBD's ENABLE, USBPULLUP and
+// EVENTCAUSE, the POWER block's USBREGSTATUS, the CLOCK block's
+// HFCLKSTAT, the FICR's revision, and the registers errata 171 and 187
+// write around ENABLE: 187's reads 0 afterwards, and 171's has bit 6 (of
+// the 0xC0 the workaround writes) clear, its other bits reading back
+// as the chip keeps them.
+const USBD_ENABLE = 0x40027500
+const USBD_USBPULLUP = 0x40027504
+const USBD_EVENTCAUSE = 0x40027400
+const POWER_USBREGSTATUS = 0x40000438
+const CLOCK_HFCLKSTAT = 0x4000040C
+const FICR_REVISION = 0x10000134
+const ERRATA_171_REG = 0x4006EC14
+const ERRATA_187_REG = 0x4006ED14
+
+// The USBD, POWER and CLOCK blocks, for the driver the probe calls
+// directly; the board's own declarations are visible to its src/bsp.nv
+// only.
+peripheral USBD_PROBE at 0x40027000
+    register TASKS_STARTEPIN[8] at 0x4 stride 4 : u32
+    register TASKS_STARTEPOUT[8] at 0x28 stride 4 : u32
+    register TASKS_EP0RCVOUT at 0x4C : u32
+    register TASKS_EP0STATUS at 0x50 : u32
+    register TASKS_EP0STALL at 0x54 : u32
+    register EVENTS_USBRESET at 0x100 : u32
+    register EVENTS_ENDEPIN[8] at 0x108 stride 4 : u32
+    register EVENTS_EP0DATADONE at 0x128 : u32
+    register EVENTS_ENDEPOUT[8] at 0x130 stride 4 : u32
+    register EVENTS_EP0SETUP at 0x15C : u32
+    register EVENTCAUSE at 0x400 : u32
+    register EPDATASTATUS at 0x46C : u32
+    register BMREQUESTTYPE at 0x480 : u32
+    register BREQUEST at 0x484 : u32
+    register WVALUEL at 0x488 : u32
+    register WVALUEH at 0x48C : u32
+    register WLENGTHL at 0x498 : u32
+    register WLENGTHH at 0x49C : u32
+    register SIZE_EPOUT[8] at 0x4A0 stride 4 : u32
+    register ENABLE at 0x500 : u32
+    register USBPULLUP at 0x504 : u32
+    register EPINEN at 0x510 : u32
+    register EPOUTEN at 0x514 : u32
+    register EPIN_PTR[8] at 0x600 stride 20 : u32
+    register EPIN_MAXCNT[8] at 0x604 stride 20 : u32
+    register EPOUT_PTR[8] at 0x700 stride 20 : u32
+    register EPOUT_MAXCNT[8] at 0x704 stride 20 : u32
+peripheral POWER_PROBE at 0x40000000
+    register EVENTS_USBPWRRDY at 0x124 : u32
+    register USBREGSTATUS at 0x438 : u32
+peripheral CLOCK_PROBE at 0x40000000
+    register TASKS_HFCLKSTART at 0x0 : u32
+    register EVENTS_HFCLKSTARTED at 0x100 : u32
+    register HFCLKSTAT at 0x40C : u32
+
+// How long the probe waits for the host to configure the device, then
+// serves its commands, then echoes, in milliseconds.
+const CONFIGURE_MS = 5000
+const SERVE_MS = 3000
+const ECHO_MS = 10000
+// The delay between two polls, in microseconds.
+const STEP_US = 100
+
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+
+fn reg(addr: Int) -> Int [hw]
+    hw.mmio_read(addr, 32)
+
+fn flag(b: Bool) -> Int
+    if b then 1 else 0
+
+// The length of what a read answered, or -1 for nothing.
+fn got(r: ?[u8]) -> Int
+    match r
+        Some(bytes) => bytes.len()
+        None => -1
+
+// A list of the first `n` of `a` to `f`.  `hal.usb` takes and answers
+// lists, which are heap values, so the probe builds them at the tier
+// that has a heap.
+@tier(rt)
+fn bytes_of(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> [Int]
+    var out: [Int] = []
+    for i in 0..n
+        out = list.push(out, if i == 0 then a else if i == 1 then b else if i == 2 then c else if i == 3 then d else if i == 4 then e else f)
+    out
+
+// The HCI Command Complete event for the command whose opcode is `op`:
+// one command may be sent next, and the status.
+@tier(rt)
+fn complete(op: Int, status: Int) -> [Int]
+    bytes_of(6, 0x0E, 0x04, 0x01, op & 0xFF, (op >> 8) & 0xFF, status)
+
+@tier(rt)
+fn main() [hw, mutate]
+    bsp.board.init()
+    hal.uart.write("usb probe\n")
+    let vbus = reg(POWER_USBREGSTATUS) & 1
+    line("vbus=", vbus)
+    line("revision=", reg(FICR_REVISION))
+
+    // Before `init`: an unconfigured device that services nothing.
+    hal.usb.poll()
+    hal.usb.detach()
+    line("configured before=", flag(hal.usb.is_configured()))
+    line("write before=", flag(hal.usb.write_bulk(0x81, bytes_of(3, 1, 2, 3, 0, 0, 0))))
+    line("read before=", got(hal.usb.read_bulk(2)))
+    line("hci before=", got(hal.usb.read_hci_cmd()))
+    line("control=", flag(hal.usb.control_transfer(bytes_of(6, 0x80, 6, 0, 1, 0, 0), bytes_of(0, 0, 0, 0, 0, 0, 0))))
+    // `hal.usb.write_bulk` answers false for an unconfigured device
+    // before it calls the driver; the driver refuses such a write too.
+    let usbd = NrfUsbd { usbd: NrfUsbdRegs.of(USBD_PROBE), power: NrfUsbPower.of(POWER_PROBE), clock: NrfHfClock.of(CLOCK_PROBE) }
+    var pkt: Vec[u8; 64] = Vec.new()
+    let _ = pkt.push(1)
+    line("driver write before=", flag(usbd.write_packet(0x81, var pkt)))
+
+    // The bring-up: `attach` enables the device first, and `init` then
+    // does nothing.  Read back.
+    hal.usb.attach()
+    hal.usb.init()
+    line("enable=", reg(USBD_ENABLE))
+    line("eventcause ready=", (reg(USBD_EVENTCAUSE) >> 11) & 1)
+    line("hfxo=", flag((reg(CLOCK_HFCLKSTAT) & 0x10001) == 0x10001))
+    line("errata 171 bit=", (reg(ERRATA_171_REG) >> 6) & 1)
+    line("errata 187 reg=", reg(ERRATA_187_REG))
+
+    line("pullup=", reg(USBD_USBPULLUP))
+    if vbus == 0
+        // Nothing on the bus: polling finds nothing, and the device
+        // stays unconfigured.
+        hal.usb.poll()
+        line("configured=", flag(hal.usb.is_configured()))
+        hal.uart.write("probe done\n")
+        while true
+            pass
+
+    // The host enumerates.
+    let t0 = hal.timer.ticks()
+    while true
+        if hal.usb.is_configured() or hal.timer.ticks() - t0 >= CONFIGURE_MS
+            break
+        hal.usb.poll()
+        hal.timer.delay_us(STEP_US)
+    line("configured=", flag(hal.usb.is_configured()))
+    line("configured after ms=", hal.timer.ticks() - t0)
+
+    // The host's first HCI commands, each answered.
+    var commands = 0
+    var answered = 0
+    let t1 = hal.timer.ticks()
+    while true
+        if hal.timer.ticks() - t1 >= SERVE_MS
+            break
+        hal.usb.poll()
+        let next: ?[u8] = hal.usb.read_hci_cmd()
+        match next
+            Some(cmd) =>
+                let op = (cmd[0] as Int) | ((cmd[1] as Int) << 8)
+                line("hci cmd=", op)
+                commands = commands + 1
+                let status = if op == 0x0C03 then 0 else 1
+                if hal.usb.write_bulk(0x81, complete(op, status))
+                    answered = answered + 1
+                else
+                    line("hci event not taken=", op)
+            None => ()
+        hal.timer.delay_us(STEP_US)
+    line("hci commands=", commands)
+    line("events sent=", answered)
+
+    // The echo on endpoint 2.
+    hal.uart.write("echo ready\n")
+    var echoed = 0
+    let t2 = hal.timer.ticks()
+    while true
+        if echoed > 0 or hal.timer.ticks() - t2 >= ECHO_MS
+            break
+        hal.usb.poll()
+        match hal.usb.read_bulk(2)
+            Some(pkt) =>
+                if hal.usb.write_bulk(0x82, pkt)
+                    echoed = pkt.len()
+            None => ()
+        hal.timer.delay_us(STEP_US)
+    line("echoed=", echoed)
+
+    // A packet the host does not read: the write gives up after its
+    // bound of one second.
+    let t3 = hal.timer.ticks()
+    line("write untaken=", flag(hal.usb.write_bulk(0x82, bytes_of(3, 7, 8, 9, 0, 0, 0))))
+    line("untaken after ms=", hal.timer.ticks() - t3)
+    // The host reads endpoint 2 IN once more, finds nothing, and says
+    // so on endpoint 2 OUT.
+    var done = 0
+    let t4 = hal.timer.ticks()
+    while true
+        if done > 0 or hal.timer.ticks() - t4 >= ECHO_MS
+            break
+        hal.usb.poll()
+        match hal.usb.read_bulk(2)
+            Some(pkt) => done = pkt.len()
+            None => ()
+        hal.timer.delay_us(STEP_US)
+    line("host done=", done)
+
+    // Endpoints the device does not have.
+    line("write ep0=", flag(hal.usb.write_bulk(0x80, bytes_of(1, 1, 0, 0, 0, 0, 0))))
+    line("write ep8=", flag(hal.usb.write_bulk(0x88, bytes_of(1, 1, 0, 0, 0, 0, 0))))
+    line("read ep0=", got(hal.usb.read_bulk(0)))
+    line("read ep2=", got(hal.usb.read_bulk(2)))
+
+    hal.usb.detach()
+    line("pullup after detach=", reg(USBD_USBPULLUP))
+    hal.usb.detach()
+    hal.uart.write("probe done\n")
+    while true
+        pass

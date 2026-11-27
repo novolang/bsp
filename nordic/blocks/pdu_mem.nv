@@ -1,0 +1,112 @@
+// nrf54/pdu_mem.nv — copy a PDU between its `Pdu` and radio memory four octets
+// at a time.
+//
+// A `Pdu` keeps its octets in a `Vec[u8; 40]`, and an element read of a Vec is a
+// call that checks the index.  A connection event has about 150 microseconds
+// between the end of a packet and the time the next may arrive, and the copy of
+// a PDU in and out of radio memory, one octet at a time, took a third of it.
+// This module reads and writes the octets as words through the address of the
+// Vec's storage, which is its 8-octet length followed by the octets.
+//
+// That layout belongs to the compiler, not to the language, so `fast_ok` checks it
+// once, at start-up, on a PDU it fills through the element interface: the first
+// eight octets read as words must be what was written.  If the check fails, every
+// copy here falls back to the octet loop and nothing else changes.  The same check
+// covers the session key and IV of an `EncKey`, which `key_word` and `iv_word` read
+// the same way.
+
+use ll_pdu
+use ll_cipher
+
+// The octets of a Vec[u8; N] follow its 8-octet length.
+const DATA_AT = 8
+
+// 0 before the check, 1 when the layout is as assumed, 2 when it is not.
+var layout = 0
+
+// The address of the octets of a PDU.  `addr_of` of a struct held in a variable
+// or a `var` parameter answers the slot that holds the struct's address, so the
+// struct is one load away.
+@no_alloc
+fn struct_addr(var p: Pdu) -> Int [hw]
+    hw.mem_read32(addr_of(p))
+
+@no_alloc
+fn key_addr(var k: EncKey) -> Int [hw]
+    hw.mem_read32(addr_of(k))
+
+@no_alloc
+fn data_addr(var p: Pdu) -> Int [hw]
+    struct_addr(var p) + DATA_AT
+
+// Check the layout of a `Pdu` and an `EncKey` once.
+fn check_layout() [hw, mutate]
+    var p = ll_pdu.pdu_new()
+    var k = ll_cipher.enc_key_new()
+    for i in 0..8
+        p.b[i] = (i + 1) as u8
+        k.sk[i] = (0x10 + i) as u8
+        k.iv[i] = (0x20 + i) as u8
+    var ok = hw.mem_read32(data_addr(var p)) == 0x04030201 and hw.mem_read32(data_addr(var p) + 4) == 0x08070605
+    ok = ok and hw.mem_read32(key_addr(var k) + DATA_AT) == 0x13121110 and hw.mem_read32(key_addr(var k) + DATA_AT + 4) == 0x17161514
+    // The IV's storage follows the key's: 8 octets of length and 16 of key.
+    ok = ok and hw.mem_read32(key_addr(var k) + DATA_AT + 16 + DATA_AT) == 0x23222120 and hw.mem_read32(key_addr(var k) + DATA_AT + 16 + DATA_AT + 4) == 0x27262524
+    if ok
+        layout = 1
+    else
+        layout = 2
+
+// Whether the word copies are in use.
+@no_alloc
+fn fast_ok() -> Bool [hw, mutate]
+    if layout == 0
+        check_layout()
+    layout == 1
+
+// Write the `p.n` octets of the PDU to memory at `at`, a word boundary.  Up to
+// three octets after them are written too.
+@no_alloc
+fn put(at: Int, var p: Pdu) [hw, mutate]
+    if fast_ok()
+        let base = data_addr(var p)
+        for w in 0..((p.n + 3) / 4)
+            hw.mem_write32(at + 4 * w, hw.mem_read32(base + 4 * w))
+    else
+        for i in 0..p.n
+            hw.mem_write8(at + i, p.b[i] as Int)
+
+// Read `n` octets from memory at `at`, a word boundary, into the PDU and set its
+// length.  Up to three octets after them in the PDU are written too.
+@no_alloc
+fn get(at: Int, var p: Pdu, n: Int) [hw, mutate]
+    p.n = n
+    if fast_ok()
+        let base = data_addr(var p)
+        for w in 0..((n + 3) / 4)
+            hw.mem_write32(base + 4 * w, hw.mem_read32(at + 4 * w))
+    else
+        for i in 0..n
+            p.b[i] = hw.mem_read8(at + i) as u8
+
+// The word of four octets of the session key from octet `4 * w`, the first octet
+// in the low byte.
+@no_alloc
+fn key_word(var k: EncKey, w: Int) -> Int [hw, mutate]
+    if fast_ok()
+        hw.mem_read32(key_addr(var k) + DATA_AT + 4 * w)
+    else
+        (k.sk[4 * w] as Int) | ((k.sk[4 * w + 1] as Int) << 8) | ((k.sk[4 * w + 2] as Int) << 16) | ((k.sk[4 * w + 3] as Int) << 24)
+
+// The word of four octets of the IV from octet `4 * w`.
+@no_alloc
+fn iv_word(var k: EncKey, w: Int) -> Int [hw, mutate]
+    if fast_ok()
+        hw.mem_read32(key_addr(var k) + DATA_AT + 16 + DATA_AT + 4 * w)
+    else
+        (k.iv[4 * w] as Int) | ((k.iv[4 * w + 1] as Int) << 8) | ((k.iv[4 * w + 2] as Int) << 16) | ((k.iv[4 * w + 3] as Int) << 24)
+
+// 0 before the check, 1 when the word copies are in use, 2 when the layout was not as assumed.
+@no_alloc
+fn layout_state() -> Int [mutate]
+    layout
+

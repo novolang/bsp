@@ -1,0 +1,56 @@
+[package]
+name        = "bsp-nrf54l15-dk"
+version     = "0.1.0"
+# hand-edit description begin: what the board is
+description = "Board-support package for the Nordic nRF54L15 DK (PCA10156), application core: the chip's registers and interrupt lines imported from Nordic's SVD file, with the memory map, clock and pins written by hand, and the hooks embedded-hal-nv's traits forward to."
+# hand-edit description end
+
+# The chip is the package named by `chip`, found in `chips/` beside this
+# directory: its peripherals, interrupt lines, memory map and hooks, and the
+# manifest keys that are the silicon's.  A key this table lacks is read from the
+# chip's [chip] table (docs/manifest.md).
+[board]
+bsp_contract  = 1
+chip          = "nrf54l15"
+# The reserved region of the RRAM, its first byte and its length: the
+# only bytes the block device (`hal.block`) may write.  The top 32 KB of
+# the application core's 1524 KB, above the program, which the build
+# stops below it: the memory map of the chip's whole RRAM is carved by
+# this key, so the board writes none.  The board carries no bootloader
+# and no other data in the RRAM.
+block_region  = [0x175000, 0x8000]
+# VCOM0, the J-Link's first virtual COM port: UARTE20 on P1.04 to P1.07.
+uart_pin_txd  = 36
+uart_pin_rxd  = 37
+uart_pin_rts  = 38
+uart_pin_cts  = 39
+aliases       = ["nrf54l15", "nrf54l15dk"]
+# The on-board J-Link's USB VID:PID, which `novo flash` looks for among
+# the attached probes.  Not read from a board: the value is the J-Link OB
+# id of Nordic's DK generation before the nRF54LM20 DK's 1366:1068, and
+# the first attached board settles it (planning/NRF54L15-BRING-UP.md).
+probe         = ["1366:1059"]
+# The DC/DC converter is this board's regulator when a manifest's `[power]`
+# table has no `dcdc` key, as on the nRF54LM20 DK: Nordic's board file
+# for the DK sets the main regulator's initial mode to DC/DC.  A board
+# built on these files without the converter's inductor sets `dcdc = false`
+# in its manifest, or removes this key.
+power_dcdc_default = true
+
+# The RRAM's regions by role, each its first byte and its length
+# (docs/manifest.md, The [flash] table; docs/embedded/bootloader.md).
+# The RRAM is 1,560,576 bytes, 3,048 blocks of 512 bytes; the controller
+# writes a block in place, and the driver's erase writes 0xFF into it, so
+# every block is an erase unit, as on the nRF54LM20A.  The layout is the
+# nRF54LM20 DK's with the data region at the top of the smaller RRAM:
+# the bootloader in the first 64 KB, status 12 KB, slot_a and slot_b 448 KB
+# each, the swap one block, data the top 32 KB, which novofs mounts.  An
+# image built without a role starts at the flash's first byte.
+[flash]
+bootloader  = [0x000000, 0x10000]
+status      = [0x010000, 0x3000]
+slot_a      = [0x013000, 0x70000]
+slot_b      = [0x083000, 0x70000]
+swap        = [0x0F3000, 0x200]
+data        = [0x175000, 0x8000]
+signing     = "optional"

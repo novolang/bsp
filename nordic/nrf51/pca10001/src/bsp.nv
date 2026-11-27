@@ -1,0 +1,28 @@
+// orbit/bsp/nordic/nrf51/pca10001/src/bsp.nv
+//
+// The pca10001 board.  Its chip is the package `nrf51822`, in `chips/`
+// beside this package's directory: the clock, the interrupt lines, the
+// peripherals and the hooks that drive them.  The build reads the chip's
+// src/chip.nv and this file as one board layer.  This file holds what is
+// around the chip: the pins of the `board` block.
+bsp Pca10001
+    chip          "nrf51822"
+
+    // hand-edit board begin: the SVD does not describe the board's pins
+    // The nRF51822 Evaluation Kit's pins (PCA10001; Nordic's board file
+    // for it, pca10001.h of the nRF51 SDK, and checked on the bench):
+    // LED0 on P0.18 and LED1 on P0.19, lit when driven high; BUTTON0 on
+    // P0.16 and BUTTON1 on P0.17, which connect the pin to ground when
+    // pressed and need the pin's pull-up; and the UART pins wired to the
+    // on-board J-Link's virtual COM port, TXD P0.09, RXD P0.11, RTS
+    // P0.08 and CTS P0.10.
+    board
+        led1     18
+        led2     19
+        button1  16
+        button2  17
+        uart_txd 9
+        uart_rxd 11
+        uart_rts 8
+        uart_cts 10
+    // hand-edit board end

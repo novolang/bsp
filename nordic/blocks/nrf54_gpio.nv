@@ -1,0 +1,134 @@
+// nrf54_gpio — the GPIO ports of Nordic's nRF54L chips.
+//
+// A port is a block of registers: OUT, OUTSET, OUTCLR, IN, DIR, DIRSET
+// and DIRCLR at 0x00 to 0x18, and PIN_CNF[n] from 0x80 (nRF54LM20A
+// Product Specification, GPIO).  The block sits at a different address
+// on every port and the ports are not evenly spaced (P0 at 0x5010A000,
+// P1 at 0x500D8200, P2 at 0x50050400 on the nRF54LM20A), so the driver
+// holds one `Nrf54GpioPort` per port and the board gives each from its
+// own declaration, `Nrf54GpioPort.of(GLOBAL_P1_S)`; the compiler checks
+// there that the board's block has these registers at these offsets.
+//
+// A pin is numbered 32 x port + n, as the PSEL registers and Nordic's
+// own code number them (P1.22 is 54).  A port has only the pins the
+// chip has (the nRF54LM20A: P0.00 to P0.09, P1.00 to P1.31, P2.00 to
+// P2.10), so the board gives each port's pins as a mask, bit n for Pm.n.
+// A pin the chip lacks is left alone and reads 0, where an unchecked
+// number would write a register past the port's PIN_CNF array.
+//
+// PIN_CNF[n] holds DIR (bit 0, 1 = output), INPUT (bit 1, 1 = the input
+// buffer disconnected), PULL (bits 2 to 3: 0 none, 1 down, 3 up),
+// DRIVE0 and DRIVE1 (bits 8 to 11), SENSE (bits 16 to 17) and CTRLSEL
+// (bits 28 to 30, 0 = the GPIO peripheral drives the pin).  The driver
+// writes whole words with CTRLSEL, DRIVE and SENSE at 0.
+//
+// `Nrf54Gpio` holds the three ports and implements embedded-hal-nv's
+// `GpioOut` over them.  It holds no state of its own, so building one
+// allocates nothing.
+
+use embedded_hal
+
+// The registers the driver drives.
+pub peripheral type Nrf54GpioPort
+    register OUT at 0x0 : u32
+    register OUTSET at 0x4 : u32
+    register OUTCLR at 0x8 : u32
+    register IN at 0xC : u32
+    register DIRSET at 0x14 : u32
+    register DIRCLR at 0x18 : u32
+    register PIN_CNF[32] at 0x80 stride 4 : u32
+        field dir : 1 @ 0
+        field input : 1 @ 1
+        field pull : 2 @ 2
+
+// The chip's pins: ports 0, 1 and 2, and the pins each has (bit n for
+// Pm.n).
+pub @value
+struct Nrf54Gpio
+    p0: Nrf54GpioPort
+    p1: Nrf54GpioPort
+    p2: Nrf54GpioPort
+    pins0: Int
+    pins1: Int
+    pins2: Int
+
+impl Nrf54Gpio
+    // The mask of the pins port `port` has, 0 for a port the chip does
+    // not have.
+    @no_alloc
+    fn mask_of(self, port: Int) -> Int
+        if port == 0
+            return self.pins0
+        if port == 1
+            return self.pins1
+        if port == 2
+            return self.pins2
+        0
+
+    // Whether the chip has the pin.
+    @no_alloc
+    fn has(self, pin: Int) -> Bool
+        if pin < 0
+            return false
+        (int.shr_logical(self.mask_of(int.shr_logical(pin, 5)), pin & 31) & 1) != 0
+
+    // The pin's port block.  The pin is one `has` accepted.
+    @no_alloc
+    fn port_of(self, pin: Int) -> Nrf54GpioPort
+        let port = int.shr_logical(pin, 5)
+        if port == 0
+            return self.p0
+        if port == 1
+            return self.p1
+        self.p2
+
+impl GpioOut for Nrf54Gpio
+    // `dir` 1 is an output with its input buffer disconnected
+    // (PIN_CNF 3), 2 an input with its pull-up (0xC), 3 an input with
+    // its pull-down (0x4), and any other value a plain input (0).
+    @no_alloc
+    fn mode(self, pin: Int, dir: Int) [hw]
+        if not self.has(pin)
+            return
+        let p = self.port_of(pin)
+        let n = pin & 31
+        if dir == 1
+            p.dirset_write(int.shl(1, n))
+            p.pin_cnf_write(n, 3)
+        else
+            p.dirclr_write(int.shl(1, n))
+            if dir == 2
+                p.pin_cnf_write(n, 12)
+            else if dir == 3
+                p.pin_cnf_write(n, 4)
+            else
+                p.pin_cnf_write(n, 0)
+
+    // One write to OUTSET or OUTCLR: the other pins keep their level.
+    @no_alloc
+    fn set(self, pin: Int, val: Int) [hw]
+        if not self.has(pin)
+            return
+        if val != 0
+            self.port_of(pin).outset_write(int.shl(1, pin & 31))
+        else
+            self.port_of(pin).outclr_write(int.shl(1, pin & 31))
+
+    @no_alloc
+    fn get(self, pin: Int) -> Int [hw]
+        if not self.has(pin)
+            return 0
+        int.shr_logical(self.port_of(pin).in_read(), pin & 31) & 1
+
+    // An output pin's input buffer is disconnected, so IN reads 0 for
+    // it; the level it is driven to is OUT's.
+    @no_alloc
+    fn toggle(self, pin: Int) [hw]
+        if not self.has(pin)
+            return
+        let p = self.port_of(pin)
+        let bit = int.shl(1, pin & 31)
+        if (int.shr_logical(p.out_read(), pin & 31) & 1) != 0
+            p.outclr_write(bit)
+        else
+            p.outset_write(bit)

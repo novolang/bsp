@@ -1,0 +1,40 @@
+// boot_app: the application tests/boot.sh starts through the bootloader,
+// built with `--role=application` into slot A.
+//
+// It says which build it is, reads whether slot A's image is confirmed,
+// confirms itself unless the build says not to, reads the word again,
+// and blinks LED1 so the bench can see it run.  tests/boot.sh builds it
+// with NAME and CONFIRM changed for the image it needs.
+
+
+let NAME = "app1"
+let CONFIRM = true
+
+fn flag(name: Str, v: Bool) [hw]
+    hal.uart.write(name)
+    hal.uart.write((if v then "=1\n" else "=0\n"))
+
+fn main() [hw]
+    bsp.board.init()
+    hal.uart.write("app ")
+    hal.uart.write(NAME)
+    hal.uart.write("\n")
+    flag("confirmed before", hal.boot.confirmed())
+    if CONFIRM
+        let rc = hal.boot.confirm()
+        hal.uart.write((if rc == 0 then "confirm rc=0\n" else "confirm failed\n"))
+    flag("confirmed after", hal.boot.confirmed())
+    let led = bsp.board.led1()
+    hal.gpio.mode(led, 1)
+    hal.uart.write("app running\n")
+    // An image on trial runs under the bootloader's watchdog: the build
+    // that confirms itself feeds it, and the one that does not leaves it
+    // unfed, so the watchdog resets the board and the next boot reverts
+    // the image.
+    while true
+        if CONFIRM
+            hal.watchdog.feed()
+        hal.gpio.set(led, 1)
+        hal.timer.delay_ms(250)
+        hal.gpio.set(led, 0)
+        hal.timer.delay_ms(250)

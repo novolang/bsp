@@ -1,0 +1,28 @@
+// uart_echo_pollt: the UART echo probe of the async yardstick, the polling
+// form run as a task.
+//
+// The loop of uart_echo_poll.nv, started with `core.rt.spawn` under
+// `core.rt.run`. It reads the same way and never parks, so what separates
+// it from uart_echo_poll.nv is the scheduler alone: the preemption tick
+// that fires every 1000 core cycles and the PendSV it runs. The probe
+// uses it to tell the cost of the scheduler from the cost of the interrupt
+// path (docs/perf/async-yardstick-2026-11-14.md, "Where the per-byte cost
+// of the interrupt form goes").
+//
+// tests/uart_echo.sh replaces the line `const BAUD = ...` below for the
+// rate under test.
+
+use core.rt
+
+const BAUD = 115200
+
+fn echo() [hw, async, mutate]
+    hal.uart.init(BAUD)
+    loop
+        let b = hal.uart.try_read_byte()
+        if b >= 0
+            hal.uart.write_byte(b)
+
+fn main() [hw, async, mutate]
+    core.rt.spawn(echo)
+    core.rt.run()

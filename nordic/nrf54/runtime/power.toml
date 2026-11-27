@@ -1,0 +1,169 @@
+# power.toml of the nRF54 family runtime: the currents of the chip's states,
+# each row with the table or document it was read from, and a row for each
+# driver type of the family.  `novo power` reads it
+# (docs/stdlib/power.md#the-tables); a row without a `source` is refused.
+#
+# Class of a row: data sheet, sibling, computed or measured.  Every row below
+# is `sibling` until the windows of planning/POWER-MANAGEMENT.md, slice 1
+# (perf/power/lm20_floors/), replace it with a measured row of the
+# nRF54LM20 DK: the chapter text of the nRF54L product specifications did not
+# open when the note was written, so these are the figures of Nordic's blog
+# and of related chips.
+#
+# The rows have no `_dcdc` and `_ldo` pair: the specification pages of the
+# nRF54L series that the project could read give no LDO row, and a Nordic
+# staff answer on DevZone quotes the data sheet, "The device can only be
+# operated in DC/DC mode", with the LDO the mode that starts the device.  So a
+# manifest's `[power] dcdc` changes the runtime's regulator write and no
+# figure of the report.
+#
+# A row is a current in microamperes.  The rows are added: a duty row is
+# added to the rest, as planning/POWER-MANAGEMENT.md section 4.5 adds them.
+
+[chip]
+name  = "nRF54LM20A"
+spec  = "nRF54L Series (nRF54L15), Nordic blog 'Next-level nRF54L Series: Cutting power consumption even further', with the nRF52840 and nRF5340 Product Specifications as siblings"
+# The state of an image that rests with every stated driver suspended.
+floor = "sleep_ram_on"
+
+# ── the chip, from Nordic's blog (planning/POWER-MANAGEMENT.md 2.2, ref 19) ──
+[state.sleep_ram_on]
+ua     = 3.0
+class  = "sibling"
+source = "nRF54L, System ON, 256 KB retained (Nordic blog, ref 19 of the note); an nRF54L15 figure"
+
+[state.sleep_ram_off]
+ua     = 0.7
+class  = "sibling"
+source = "nRF54L, System ON, no RAM retained (Nordic blog, ref 19 of the note); an nRF54L15 figure"
+
+[state.off_ram_off]
+ua     = 0.6
+class  = "sibling"
+source = "nRF54L, System OFF (Nordic blog, ref 19 of the note); an nRF54L15 figure"
+
+[state.off_grtc]
+ua     = 0.8
+class  = "sibling"
+source = "nRF54L, System OFF with the GRTC waking (Nordic blog, ref 19 of the note); an nRF54L15 figure"
+
+[state.cpu_run_128mhz]
+ua     = 2600
+class  = "sibling"
+source = "nRF54L, CoreMark at 128 MHz from NVM (Nordic blog, ref 19 of the note); an nRF54L15 figure"
+
+[state.radio_tx_0dbm]
+ua     = 4800
+class  = "sibling"
+source = "nRF54L, radio TX at 0 dBm (Nordic blog, ref 19 of the note); an nRF54L15 figure"
+
+[state.radio_tx_8dbm]
+ua     = 9800
+class  = "sibling"
+source = "nRF54L, radio TX at 8 dBm (Nordic blog, ref 19 of the note); an nRF54L15 figure"
+
+[state.radio_rx]
+ua     = 3400
+class  = "sibling"
+source = "nRF54L, radio RX (Nordic blog, ref 19 of the note); an nRF54L15 figure"
+
+[state.advertiser_average]
+ua     = 45
+class  = "sibling"
+source = "nRF54L, average current of an advertiser, an Online Power Profiler scenario quoted by Nordic's blog; the interval and payload are not in the extract"
+
+[state.connection_average]
+ua     = 26
+class  = "sibling"
+source = "nRF54L, average current of a Peripheral connection, an Online Power Profiler scenario quoted by Nordic's blog; the interval and payload are not in the extract"
+
+# ── the siblings: nRF52840 and nRF5340 data sheet rows ──
+[state.timer_hfint]
+ua     = 418
+class  = "sibling"
+source = "nRF52840 Product Specification, current consumption, TIMER running, ITIMER0: one TIMER at 1 MHz on the internal oscillator"
+
+[state.timer_hfxo]
+ua     = 646
+class  = "sibling"
+source = "nRF52840 Product Specification, current consumption, TIMER running, ITIMER2: one TIMER at 1 MHz on the crystal"
+
+[state.hfxo_over_hfint]
+ua     = 228
+class  = "sibling"
+source = "nRF52840 Product Specification, ITIMER2 less ITIMER0 (646 less 418 uA): what the crystal adds to a running TIMER; planning/POWER-MANAGEMENT.md section 2.2"
+
+[state.saadc_task]
+ua     = 160
+class  = "sibling"
+source = "nRF5340 Product Specification, current consumption, ISAADC,TASK: SAADC sampling at 1 kHz from the RTC, internal oscillator"
+
+[state.uarte_rx_idle_hfint]
+ua     = 645
+class  = "sibling"
+source = "nRF5340 Product Specification, current consumption, IUARTE,IDLE0: UARTE receiver idle and started, without the crystal"
+
+[state.uarte_rx_idle_hfxo]
+ua     = 840
+class  = "sibling"
+source = "nRF5340 Product Specification, current consumption, IUARTE,IDLE1: UARTE receiver idle and started, with the crystal"
+
+[state.spim_2mbps_hfint]
+ua     = 935
+class  = "sibling"
+source = "nRF5340 Product Specification, current consumption, ISPIM0: SPIM at 2 Mbps on the internal oscillator"
+
+[state.twim_100kbps_hfint]
+ua     = 965
+class  = "sibling"
+source = "nRF5340 Product Specification, current consumption, ITWIM0: TWIM at 100 kbps on the internal oscillator"
+
+# ── the Host image of 2026-11-19, measured ──
+# The Host program on the nRF54LM20 DK draws 0.780 mA between events with
+# the crystal and the PLL started by serial_init and never stopped and the
+# UARTE receiver armed (docs/embedded/async-demos.md, 'The current between
+# events'; docs/perf/data/2026-11-19-ppk2/device_sensors-task-advertising.csv.gz,
+# median of the quiet bins).  The row is that figure less the 3.0 uA floor
+# row, so that floor plus row is the measured 780 uA.  perf/power/lm20_floors/
+# P8 re-measures it as the receiver's part of a sleeping image.
+[state.console_rx_hfxo_pll]
+ua     = 777.0
+class  = "measured"
+source = "0.780 mA between events of the Host image (docs/embedded/async-demos.md, device_sensors-task-advertising), less the sleep_ram_on row of 3.0 uA"
+
+# ── the drivers of the family ──
+# `blocks` are the resources an image that reaches an opaque driver cannot
+# release; `[]` says the family knows the driver needs none.  `rests` is a
+# row added to the rest of an image that reaches the driver, for a driver
+# whose resource is held for the life of the program.
+
+# The console's UARTE: the crystal and the PLL start in serial_init and
+# nothing stops them; the receiver is armed for the life of the program.
+[driver.Nrf54Serial]
+rests = "console_rx_hfxo_pll"
+
+# The radio needs the crystal in time for each event (MPSL, planning/
+# POWER-MANAGEMENT.md 2.1); the Controller owns it.
+[driver.Nrf54RadioBle]
+blocks = ["HFXO"]
+
+# The GRTC is the board clock and the idle task's deadline.  It runs on the
+# low-frequency clock, which no driver can release and which the sleep rows
+# include, so it blocks none of the six resources.
+[driver.Nrf54GrtcClock]
+blocks = []
+
+[driver.Nrf54GrtcSleep]
+blocks = []
+
+# Registers and ports: no clock of their own.
+[driver.Nrf54Gpio]
+blocks = []
+
+[driver.Nrf54Rramc]
+blocks = []
+
+# The watchdog cannot be stopped once started; it runs on the low-frequency
+# clock, which the sleep rows include (planning/POWER-MANAGEMENT.md 4.2).
+[driver.NrfWdt]
+blocks = []

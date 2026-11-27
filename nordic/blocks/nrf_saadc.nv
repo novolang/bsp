@@ -1,0 +1,275 @@
+// nrf_saadc — the SAADC, the successive-approximation analog-to-digital
+// converter of Nordic's nRF52 chips and of the nRF5340's application
+// core: one-shot, single-ended reads.
+//
+// The driver is written from the nRF52840 Product Specification v1.11,
+// § 6.23.  A read is one conversion on channel 0 of the converter, with
+// the analog input the caller names connected to it:
+//
+//   - inputs 0 to 7 are AIN0 to AIN7, and 8 is the chip's supply, VDD,
+//     which needs no wiring.  CH[0].PSELP takes the input plus one for
+//     all nine (§ 6.23.7, CH[n].PSELP: AnalogInput0 is 1, VDD is 9);
+//   - single-ended, the negative input grounded inside the converter
+//     (§ 6.23.1), with the internal 0.6 V reference and a gain of 1/6,
+//     so the full scale is 3.6 V at the input (§ 6.23.1.4);
+//   - 10 µs of acquisition, enough for a source of up to 100 kΩ
+//     (§ 6.23.1.2), at 12 bits with no oversampling: a reading is 0 to
+//     4095, and one step is 3600/4096 mV (§ 6.23.3).
+//
+// The conversion runs in Single-channel Single Conversion mode
+// (§ 6.23.2.1): START applies the result buffer, SAMPLE takes the
+// sample, and END says EasyDMA has written it to RAM (§ 6.23.4).  The
+// result buffer is a static the driver owns, so a read allocates
+// nothing; EasyDMA writes RAM only, and the result is a 16-bit two's
+// complement value there.  A compiler fence stands between the buffer
+// and the START task, and between the END event and the buffer's read,
+// so the compiler keeps the program's access on its side of the
+// transfer; none of these cores caches RAM, so nothing more is needed.
+// The converter is enabled for each read and disabled after it, so it
+// draws nothing between reads.
+//
+// The converter's offset is calibrated once, before the first read
+// (§ 6.23.6 recommends it before use, and again after a change of more
+// than 10 °C, which a program can ask for with `calibrate`).
+//
+// The nRF52840's and the nRF52832's SVD files declare the block at the
+// same base, 0x40007000, with the same registers at the same offsets.
+// The nRF5340's declares it at 0x5000E000 (secure) with the same
+// registers at the same offsets, the PUBLISH and SUBSCRIBE registers
+// added, and the same CH[n].PSELP codes (VDD is 9), CONFIG fields, gain
+// and 0.6 V internal reference (nRF5340 Product Specification, SAADC).
+// So one driver serves the three chips.
+//
+// Each chip has errata of its own, and a step one chip needs before the
+// converter is configured is not one the other may run: the nRF52's
+// anomaly 212 writes internal registers at 0x640 to 0xFFC that the
+// nRF5340's documentation does not describe (on the nRF5340 the first
+// three are trim registers SystemInit fills from the FICR).  So the
+// chip's step lives in the chip's family runtime, which runs it once
+// before the driver first configures the converter (`started` answers
+// whether it has): the nRF52's for anomaly 212, the nRF53's for the
+// nRF5340's anomaly 65.  A program that drives `NrfAdc` without the
+// runtime's ADC hooks runs its chip's step itself.
+//
+// The errata the driver itself carries, because they hold on every chip
+// it serves or cost nothing where they do not:
+//
+//   - 237 and 252 (nRF52840 Rev 2; 252 also nRF52832 Rev 1):
+//     CALIBRATEOFFSET between START and END writes wrong samples to
+//     RAM.  The driver calibrates only with the converter stopped.
+//   - 86 and 178 (nRF52832 Rev 1): after a calibration, a START may
+//     write a sample nobody took, and END may come early.  The
+//     calibration follows the sequence the errata give, STOP, STOPPED,
+//     CALIBRATEOFFSET, CALIBRATEDONE, STOP, STOPPED, and only then
+//     START; the nRF52840 and the nRF5340 run the same sequence.
+//   - 74 and 150 (nRF52832 Rev 1): false or missing STARTED events
+//     with 5 µs of acquisition or less.  The driver acquires for 10 µs
+//     and writes CH[0].CONFIG, with its acquisition time, last before
+//     ENABLE, as anomaly 74 asks.
+//
+// Not applied, because the driver never meets their conditions:
+//
+//   - 241 and 276 (both nRF52 chips): 400 µA of static current after
+//     the converter is disabled following a scan with burst, or a scan,
+//     over several channels.  The driver enables one channel.
+//   - 266 (both nRF52 chips): gain error with VDD/4 as the reference
+//     and a gain of 1 or 1/2 below 2.1 V.  The driver uses the internal
+//     reference, which is the erratum's workaround.
+//   - 3 (nRF5340 Engineering A): VDDHDIV5 is not functional.  The
+//     driver offers no VDDHDIV5 input.
+//   - 23 (nRF5340 Engineering A): no events after a switch from scan
+//     mode to a single channel with burst on.  The driver uses no burst
+//     and one channel.
+//
+// `NrfAdc` holds the instance and implements embedded-hal-nv's `Adc`
+// over it.  The calibration flag is a static byte rather than a module
+// variable, so the methods carry the `[hw]` effect the trait declares
+// and no `[mutate]`.
+
+use embedded_hal
+
+pub peripheral type NrfSaadc
+    register TASKS_START at 0x0 : u32
+    register TASKS_SAMPLE at 0x4 : u32
+    register TASKS_STOP at 0x8 : u32
+    register TASKS_CALIBRATEOFFSET at 0xC : u32
+    register EVENTS_STARTED at 0x100 : u32
+    register EVENTS_END at 0x104 : u32
+    register EVENTS_DONE at 0x108 : u32
+    register EVENTS_RESULTDONE at 0x10C : u32
+    register EVENTS_CALIBRATEDONE at 0x110 : u32
+    register EVENTS_STOPPED at 0x114 : u32
+    register INTENCLR at 0x308 : u32
+    register ENABLE at 0x500 : u32
+    register CH_PSELP[8] at 0x510 stride 16 : u32
+    register CH_PSELN[8] at 0x514 stride 16 : u32
+    register CH_CONFIG[8] at 0x518 stride 16 : u32
+    register RESOLUTION at 0x5F0 : u32
+    register OVERSAMPLE at 0x5F4 : u32
+    register SAMPLERATE at 0x5F8 : u32
+    register RESULT_PTR at 0x62C : u32
+    register RESULT_MAXCNT at 0x630 : u32
+    register RESULT_AMOUNT at 0x634 : u32
+
+// The result buffer: one 16-bit sample, which EasyDMA writes.
+static SAADC_RESULT : [u8; 4]
+
+// 1 once the converter is configured and calibrated, 0 after reset.
+static SAADC_READY : [u8; 1]
+
+// CH[0].CONFIG: RESP and RESN bypassed (bits 0 to 5 zero), a gain of
+// 1/6 (GAIN 0, bits 8 to 10), the internal reference (REFSEL 0, bit
+// 12), 10 µs of acquisition (TACQ 2, bits 16 to 18), single-ended
+// (MODE 0, bit 20) and no burst (BURST 0, bit 24).
+let CH_CONFIG_SE_GAIN1_6_TACQ10 = 0x00020000
+
+// RESOLUTION 2: 12 bits.
+let RESOLUTION_12BIT = 2
+
+// The highest input a read accepts: 8, the supply.
+let INPUT_VDD = 8
+
+// One analog-to-digital converter.
+pub @value
+struct NrfAdc
+    saadc: NrfSaadc
+
+impl Adc for NrfAdc
+    // One conversion of `channel`, 0 to 4095, or -1 for a channel
+    // outside 0 to 8.  A reading just below ground, which the converter
+    // gives as a negative count, is 0.
+    @no_alloc
+    fn read_raw(self, channel: Int) -> Int [hw]
+        if channel < 0 or channel > INPUT_VDD
+            return -1
+        if not self.started()
+            self.start()
+        self.saadc.ch_pselp_write(0, channel + 1)
+        self.saadc.enable_write(1)
+        // The converter runs from here to the DISABLE below: its hold on a
+        // high-frequency clock, the internal oscillator being enough.
+        core.power.hold(core.power.HFINT)
+        self.saadc.result_ptr_write(addr_of(SAADC_RESULT))
+        self.saadc.result_maxcnt_write(1)
+        self.saadc.events_started_write(0)
+        self.saadc.events_end_write(0)
+        // EasyDMA writes the buffer once START applies it, so nothing
+        // the program does to the buffer may move past the start.
+        hw.compiler_fence()
+        self.saadc.tasks_start_write(1)
+        // Each wait reads its event until it is set; one that is set
+        // already ends the wait at the first read.
+        while true
+            if self.saadc.events_started_read() != 0
+                break
+        self.saadc.events_started_write(0)
+        self.saadc.tasks_sample_write(1)
+        while true
+            if self.saadc.events_end_read() != 0
+                break
+        self.saadc.events_end_write(0)
+        // END says EasyDMA has written the sample, so the sample's read
+        // must not move ahead of the event's.
+        hw.compiler_fence()
+        let raw = hw.mmio_read(addr_of(SAADC_RESULT), 16)
+        self.stop()
+        self.saadc.events_done_write(0)
+        self.saadc.events_resultdone_write(0)
+        self.saadc.ch_pselp_write(0, 0)
+        core.power.release(core.power.HFINT)
+        self.saadc.enable_write(0)
+        if raw >= 0x8000 then 0 else raw
+
+    // Millivolts at the input: the count over the 3.6 V full scale, or
+    // -1 for a channel outside 0 to 8.
+    @no_alloc
+    fn read_mv(self, channel: Int) -> Int [hw]
+        let raw = self.read_raw(channel)
+        if raw < 0 then -1 else raw * 3600 / 4096
+
+impl NrfAdc
+    // Whether `start` has configured the converter since reset.  The
+    // chip's family runtime runs its chip's step while this is false.
+    @no_alloc
+    fn started(self) -> Bool
+        hw.mem_read8(addr_of(SAADC_READY)) != 0
+
+    // Configures the converter and calibrates its offset, once, before
+    // the first read.
+    @no_alloc
+    fn start(self)
+        self.saadc.enable_write(0)
+        self.saadc.intenclr_write(0xFFFFFFFF)
+        self.saadc.resolution_write(RESOLUTION_12BIT)
+        self.saadc.oversample_write(0)
+        self.saadc.samplerate_write(0)
+        for n in 0..8
+            self.saadc.ch_pselp_write(n, 0)
+            self.saadc.ch_pseln_write(n, 0)
+        // The acquisition time is the last setting before ENABLE
+        // (anomaly 74).
+        self.saadc.ch_config_write(0, CH_CONFIG_SE_GAIN1_6_TACQ10)
+        self.calibrate()
+        hw.mem_write8(addr_of(SAADC_READY), 1)
+
+    // Calibrates the converter's offset with the converter stopped on
+    // both sides (anomalies 86, 178, 237 and 252), and leaves it
+    // disabled.
+    @no_alloc
+    fn calibrate(self)
+        self.saadc.enable_write(1)
+        core.power.hold(core.power.HFINT)
+        self.stop()
+        self.saadc.events_calibratedone_write(0)
+        self.saadc.tasks_calibrateoffset_write(1)
+        while true
+            if self.saadc.events_calibratedone_read() != 0
+                break
+        self.saadc.events_calibratedone_write(0)
+        self.stop()
+        self.saadc.events_started_write(0)
+        self.saadc.events_end_write(0)
+        self.saadc.events_done_write(0)
+        self.saadc.events_resultdone_write(0)
+        core.power.release(core.power.HFINT)
+        self.saadc.enable_write(0)
+
+    // STOP, and wait for STOPPED, which the converter raises whether or
+    // not it was started (§ 6.23.1).
+    @no_alloc
+    fn stop(self)
+        self.saadc.events_stopped_write(0)
+        self.saadc.tasks_stop_write(1)
+        while true
+            if self.saadc.events_stopped_read() != 0
+                break
+        self.saadc.events_stopped_write(0)
+
+// What the converter needs from the clocks.  It pins a high-frequency
+// clock while it converts, and the internal oscillator is enough (Nordic
+// Academy, clock sources: the SAADC "can run on" it), so `pins` names
+// HFINT; `read_raw` and `calibrate` hold it from ENABLE to DISABLE.  The
+// converter is disabled between reads already, so `suspend` also forgets
+// that `start` configured it: the next read configures and calibrates it
+// again, which is why `keeps_state` is false.  The calibration time is
+// not measured here and `wake_us` keeps its default.
+// cov: skip — runs only where a program suspends the converter; nothing calls `suspend` or `resume` yet
+impl Powered for NrfAdc
+    fn pins(self) -> Int
+        int.shl(1, core.power.HFINT)
+
+    fn keeps_state(self) -> Bool
+        false
+
+    // Stopped and disabled, and the next read configures it again.
+    @no_alloc
+    fn suspend(self) [hw, mutate]
+        self.stop()
+        self.saadc.enable_write(0)
+        hw.mem_write8(addr_of(SAADC_READY), 0)
+
+    // Configured and calibrated, which leaves it disabled; the first read
+    // after it enables the converter.
+    @no_alloc
+    fn resume(self) [hw, mutate]
+        self.start()

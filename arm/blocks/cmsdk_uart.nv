@@ -1,0 +1,175 @@
+// cmsdk_uart — the receive side of the Arm CMSDK APB UART, the console
+// UART of the Arm MPS2 machines QEMU emulates.
+//
+// The register map is the CMSDK's (Arm Cortex-M System Design Kit
+// Technical Reference Manual, DDI 0479, § 4.3), which QEMU's
+// cmsdk-apb-uart model follows:
+//
+//   - DATA (+0x00): the received byte on a read, the byte to send on a
+//     write; a read clears STATE.RXFULL;
+//   - STATE (+0x04): bit 0 the transmit buffer full, bit 1 the receive
+//     buffer full;
+//   - CTRL (+0x08): bit 0 the transmitter enable, bit 1 the receiver
+//     enable, bit 3 the receive interrupt enable;
+//   - INTSTATUS (+0x0C): bit 1 the receive interrupt, cleared by
+//     writing 1;
+//   - BAUDDIV (+0x10): the divisor of the baud rate.  QEMU's model
+//     refuses one below 16, so the driver writes 16.
+//
+// On the machines the UART is connected to QEMU's character device,
+// which `-nographic` gives to the terminal QEMU runs in.  The receive
+// buffer holds one byte, and the model delivers a byte whenever the
+// receiver is on, whether or not a read is waiting for it.
+//
+// What the driver serves is the console's input: a read that does not
+// wait, and a read armed on a Future that the receive interrupt
+// resolves, with its inverse.  The log's output stays on the build's
+// log transport.  One read is outstanding at a time, as the receive
+// buffer is one byte: a second arm while one is outstanding is refused
+// rather than queued, which keeps the driver free of allocation and
+// the failure at the caller.  The armed Future and the counts are
+// module state, so the methods that touch them are `[mutate]`.
+
+use core.rt
+
+// The read the receive interrupt completes: armed or not, the caller's
+// Future, whether the line has been set up, and the interrupts taken.
+// A module-level variable is one variable with every other module's of
+// the same name in an image, a program's included, so each name carries
+// the driver's prefix.
+var cmsdk_rx_armed = false
+var cmsdk_rx_target: ?Future = None
+var cmsdk_rx_inited = false
+var cmsdk_rx_irqs = 0
+
+// The registers.
+let UART_DATA = 0x00
+let UART_STATE = 0x04
+let UART_CTRL = 0x08
+let UART_INTSTATUS = 0x0C
+let UART_BAUDDIV = 0x10
+
+// CTRL's enables, STATE's receive-buffer-full bit and INTSTATUS's
+// receive interrupt.
+let CTRL_TX_EN = 1
+let CTRL_RX_EN = 2
+let CTRL_RXINT_EN = 8
+let STATE_RXFULL = 2
+let INT_RX = 2
+
+// The lowest divisor QEMU's model takes.
+let BAUDDIV_MIN = 16
+
+// `base` is the UART's address and `irq` the number of its receive
+// interrupt line.
+pub @value
+struct Mps2Uart
+    base: Int
+    irq: Int
+
+impl Mps2Uart
+    @no_alloc
+    fn reg(self, off: Int) -> Int [hw]
+        hw.mmio_read(self.base + off, 32)
+
+    @no_alloc
+    fn set_reg(self, off: Int, v: Int) [hw]
+        hw.mmio_write(self.base + off, 32, v)
+
+    // Once: the divisor, then the receive line at the lowest priority,
+    // its pending bit cleared, and enabled.  At the lowest priority the
+    // handler cannot preempt PendSV and runs under the scheduler's
+    // critical sections, which mask by priority.
+    @no_alloc
+    fn rx_init(self) [hw, mutate]
+        if cmsdk_rx_inited
+            return
+        cmsdk_rx_inited = true
+        self.set_reg(UART_BAUDDIV, BAUDDIV_MIN)
+        hw.mmio_write(0xE000E400 + self.irq, 8, 0xFF)
+        hw.mmio_write(0xE000E280 + (self.irq / 32) * 4, 32, int.shl(1, self.irq & 31))
+        hw.mmio_write(0xE000E100 + (self.irq / 32) * 4, 32, int.shl(1, self.irq & 31))
+
+    // The byte in the receive buffer, which the read takes out of it,
+    // with its interrupt cleared.
+    @no_alloc
+    fn take_byte(self) -> Int [hw]
+        let b = self.reg(UART_DATA) & 0xFF
+        self.set_reg(UART_INTSTATUS, INT_RX)
+        b
+
+    // The next byte, or -1 at once when none is waiting.  A read that
+    // `read_arm` left armed owns the next byte, so this answers -1 while
+    // one is.  The receiver is turned on if it is off.
+    @no_alloc
+    fn try_read_byte(self) -> Int [hw, mutate]
+        self.rx_init()
+        if cmsdk_rx_armed
+            return -1
+        if (self.reg(UART_CTRL) & CTRL_RX_EN) == 0
+            self.set_reg(UART_CTRL, CTRL_TX_EN | CTRL_RX_EN)
+        if (self.reg(UART_STATE) & STATE_RXFULL) == 0
+            return -1
+        self.take_byte()
+
+    // Arms the receiver and its interrupt to resolve `f` with the next
+    // byte, and answers 0.  A byte already waiting when the read is armed
+    // resolves `f` before the arm returns, since its edge has passed.  A
+    // second arm while one is outstanding resolves its Future with -1
+    // and answers -1.
+    @no_alloc
+    fn read_arm(self, f: Future) -> Int [hw, mutate]
+        self.rx_init()
+        if cmsdk_rx_armed
+            core.rt.future_set(f, -1)
+            return -1
+        cmsdk_rx_target = Some(f)
+        cmsdk_rx_armed = true
+        self.set_reg(UART_CTRL, CTRL_TX_EN | CTRL_RX_EN | CTRL_RXINT_EN)
+        if (self.reg(UART_STATE) & STATE_RXFULL) != 0
+            let b = self.take_byte()
+            cmsdk_rx_armed = false
+            cmsdk_rx_target = None
+            core.rt.future_set(f, b)
+        0
+
+    // Takes the outstanding read off the receiver and answers whether
+    // there was one.  True means the interrupt will not resolve that
+    // Future, so the caller owns it; false means nothing was armed or the
+    // interrupt has already resolved it.  Interrupts are masked
+    // (PRIMASK), so the handler cannot run between the test and the
+    // release.  The receive interrupt goes and the receiver stays on, so
+    // a byte that arrives before the next arm waits for it.
+    @no_alloc
+    fn read_disarm(self) -> Bool [hw, mutate]
+        let mask = hw.irq_disable()
+        let was = cmsdk_rx_armed
+        if was
+            cmsdk_rx_armed = false
+            cmsdk_rx_target = None
+            self.set_reg(UART_CTRL, CTRL_TX_EN | CTRL_RX_EN)
+            self.set_reg(UART_INTSTATUS, INT_RX)
+        hw.irq_restore(mask)
+        was
+
+    @no_alloc
+    fn read_irqs(self) -> Int [mutate]
+        cmsdk_rx_irqs
+
+    // The receive interrupt: one read per arm, so the interrupt enable
+    // goes as the read is resolved, and a byte that arrives with nothing
+    // armed stays in the receive buffer for the next arm or
+    // `try_read_byte`.
+    @no_alloc
+    fn on_interrupt(self) [hw, mutate]
+        if (self.reg(UART_INTSTATUS) & INT_RX) == 0
+            // cov: skip — runs only for an interrupt with no receive pending, which the machine raises on this line for nothing else
+            return
+        self.set_reg(UART_INTSTATUS, INT_RX)
+        self.set_reg(UART_CTRL, CTRL_TX_EN | CTRL_RX_EN)
+        cmsdk_rx_irqs = int.wrapping_add(cmsdk_rx_irqs, 1)
+        let Some(f) = cmsdk_rx_target else return
+        let b = self.reg(UART_DATA) & 0xFF
+        cmsdk_rx_armed = false
+        cmsdk_rx_target = None
+        core.rt.future_set(f, b)

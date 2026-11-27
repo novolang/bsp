@@ -1,0 +1,23 @@
+[package]
+name        = "staged-slot-probe"
+version     = "0.1.0"
+description = "The nRF52840-DK with the update staged in the MX25R6435F: a project whose [flash] table puts slot B off the chip, as the staged range of the external flash, and slot A on nearly the whole of the chip's flash."
+main        = "src/main.nv"
+
+# The partition table of the staged layout (docs/embedded/bootloader.md, The staged layout; docs/manifest.md, The staged slot on an external flash).
+# Slot A is every page of the chip's flash above the bootloader and the status region, 239 pages (956 KB) in place of the 115 of the board's own table;
+# there is no slot B and no swap area in the chip's flash.  The update is staged in the first 956 KB of the MX25R6435F and the backup of slot A is
+# the 956 KB after the first megabyte, so the data region keeps the 256 KB at 4 MB it has in ../external_data.  Build the bootloader and a program
+# from this folder:
+#
+#   novo build --target=nrf52840-dk --role=bootloader ../../../../../../novoboot/src/main.nv
+#   novo build --target=nrf52840-dk --role=application src/main.nv
+[flash]
+bootloader  = [0x00000, 0x10000]
+status      = [0x10000, 0x1000]
+slot_a      = [0x11000, 0xEF000]
+staged      = { device = "mx25r6435f", start = 0x000000, bytes = 0xEF000 }
+backup      = { device = "mx25r6435f", start = 0x100000, bytes = 0xEF000 }
+data        = { device = "mx25r6435f", start = 0x400000, bytes = 0x40000 }
+erase_units = [[0x1000, 256]]
+signing     = "optional"

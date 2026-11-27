@@ -1,0 +1,214 @@
+// board_hal_probe — the embedded-hal-nv handles, the GRTC clock, the
+// RRAM block device and what SystemInit left, on the nRF54LM20 DK, one
+// `label=value` line each for tests/run.sh to check.
+//
+// Built without `--hci-uart=physical`, so `hal.uart.write` lines go to
+// RTT.  The probe repeats its report every REPORT_MS, so a reader that
+// attaches late still sees all of it.
+
+use core.rt
+use embedded_hal
+
+// Port 1's OUT register, through its secure alias: the level each
+// output pin is driven to.  An output pin's input buffer is
+// disconnected, so the IN register that `get` reads says nothing about
+// it; this does.
+const P1_OUT = 0x500D8200
+
+// The core's cycle counter, DWT CYCCNT, and its switches.
+const DWT_CYCCNT = 0xE0001004
+
+const REPORT_MS = 2000
+
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+    hal.timer.delay_ms(10)
+
+fn driven(pin: Int) -> Int [hw]
+    int.shr_logical(hw.mem_read32(P1_OUT), pin - 32) & 1
+
+fn flag(b: Bool) -> Int
+    if b
+        return 1
+    return 0
+
+// The FICR.TRIMCNF entries SystemInit copied: how many there are, and
+// how many of their targets read back the entry's value.
+fn trim_entries() -> Int [hw]
+    var n = 0
+    while n < 64 and (hw.mem_read32(0x00FFC400 + 8 * n) & 0xFFFFFFFF) != 0xFFFFFFFF and hw.mem_read32(0x00FFC400 + 8 * n) != 0
+        n = n + 1
+    n
+
+fn trim_matching() -> Int [hw]
+    var m = 0
+    for n in 0..trim_entries()
+        let a = hw.mem_read32(0x00FFC400 + 8 * n)
+        if hw.mem_read32(a) == hw.mem_read32(0x00FFC404 + 8 * n)
+            m = m + 1
+    m
+
+// What SystemInit leaves: the CPU clock, the cache, the crystals'
+// load capacitors, the debug-access signals and the glitch detector.
+fn system_init_part() [hw]
+    line("pll currentfreq=", hw.mem_read32(0x50120804))
+    line("icache enable=", hw.mem_read32(0xE0082404))
+    line("hfxo intcap=", hw.mem_read32(0x5012071C))
+    line("lfxo intcap=", hw.mem_read32(0x50120904))
+    line("dbgen=", hw.mem_read32(0x500EF500) & 3)
+    line("niden=", hw.mem_read32(0x500EF508) & 3)
+    line("spiden=", hw.mem_read32(0x500EF510) & 3)
+    line("spniden=", hw.mem_read32(0x500EF518) & 3)
+    line("ap dbgen=", hw.mem_read32(0x500EF700) & 3)
+    line("glitchdet config=", hw.mem_read32(0x5004E5A0))
+    line("vregmain dcdcen=", hw.mem_read32(0x50120600) & 1)
+    line("trim entries=", trim_entries())
+    line("trim matching=", trim_matching())
+    line("part=", hw.mem_read32(0x00FFC31C))
+    line("rram kb=", hw.mem_read32(0x00FFC32C))
+
+fn gpio_part() [hw]
+    let gpio = BoardGpio { id: 0 }
+    let timer = BoardTimer { id: 0 }
+    let led = bsp.board.led1()
+    gpio.mode(led, 1)
+    gpio.set(led, 1)
+    line("driven after set 1=", driven(led))
+    gpio.set(led, 0)
+    line("driven after set 0=", driven(led))
+    gpio.toggle(led)
+    line("driven after toggle=", driven(led))
+    gpio.toggle(led)
+    line("driven after second toggle=", driven(led))
+    // Button 1 connects its pin to ground when pressed and leaves it
+    // floating otherwise, so the pull decides what an idle button reads.
+    let button = bsp.board.button1()
+    gpio.mode(button, 2)
+    timer.delay_us(100)
+    line("button with pull-up=", gpio.get(button))
+    gpio.mode(button, 3)
+    timer.delay_us(100)
+    line("button with pull-down=", gpio.get(button))
+    // Port 0 has ten pins and port 2 eleven: a pin past them is left
+    // alone and reads 0.
+    line("pin past port 0 reads=", gpio.get(10))
+    line("pin past port 2 reads=", gpio.get(64 + 11))
+    // The LED is left off.
+    gpio.mode(led, 1)
+    gpio.set(led, 0)
+
+// The GRTC clock against the cycle counter: a delay of 1000 us takes
+// about 1000 x the core clock in MHz cycles.
+fn timer_part() [hw, mutate]
+    let timer = BoardTimer { id: 0 }
+    hw.mem_write32(0xE000EDFC, hw.mem_read32(0xE000EDFC) | 0x1000000)
+    hw.mem_write32(0xE0001000, hw.mem_read32(0xE0001000) | 1)
+    let t0 = timer.ticks_us()
+    let c0 = hw.mem_read32(DWT_CYCCNT) & 0xFFFFFFFF
+    timer.delay_us(1000)
+    let c1 = hw.mem_read32(DWT_CYCCNT) & 0xFFFFFFFF
+    let t1 = timer.ticks_us()
+    let cycles = (c1 - c0) & 0xFFFFFFFF
+    line("ticks_us nonzero=", flag(t0 > 0))
+    line("cycles in 1000 us=", cycles)
+    line("ticks_us advanced=", t1 - t0)
+    let t2 = timer.ticks_us()
+    timer.delay_ms(20)
+    let t3 = timer.ticks_us()
+    line("delay_ms(20) us=", t3 - t2)
+    let m0 = timer.ticks_ms()
+    timer.delay_ms(50)
+    line("ticks_ms in 50 ms=", timer.ticks_ms() - m0)
+
+// The GRTC against the 32 MHz crystal.  TIMER10 counts the crystal at
+// PRESCALER 0, so over a window of GRTC microseconds it counts 32 ticks
+// for each, and the difference in parts per million is the GRTC's error
+// (the crystal's own is about 10).  Before the 32.768 kHz crystal was
+// selected the GRTC ran from the RC oscillator and counted about 2800
+// parts per million slow.  The PLL starts before the crystal (erratum
+// 39), as the runtime's `clock_hf_start` does.
+const CLOCK_XOSTART = 0x5010E000
+const CLOCK_PLLSTART = 0x5010E008
+const CLOCK_XOSTARTED = 0x5010E100
+const TIMER10 = 0x50085000
+const WINDOW_MS = 2000
+
+fn grtc_vs_crystal_part() [hw, mutate]
+    let timer = BoardTimer { id: 0 }
+    hw.mem_write32(CLOCK_PLLSTART, 1)
+    hw.mem_write32(CLOCK_XOSTART, 1)
+    var spins = 0
+    while hw.mem_read32(CLOCK_XOSTARTED) == 0 and spins < 8000000
+        spins = spins + 1
+    line("crystal started=", flag(hw.mem_read32(CLOCK_XOSTARTED) != 0))
+    hw.mem_write32(TIMER10 + 0x504, 0)
+    hw.mem_write32(TIMER10 + 0x508, 3)
+    hw.mem_write32(TIMER10 + 0x510, 0)
+    hw.mem_write32(TIMER10 + 0xC, 1)
+    hw.mem_write32(TIMER10 + 0x0, 1)
+    let g0 = timer.ticks_us()
+    hw.mem_write32(TIMER10 + 0x40, 1)
+    let x0 = hw.mem_read32(TIMER10 + 0x540) & 0xFFFFFFFF
+    timer.delay_ms(WINDOW_MS)
+    let g1 = timer.ticks_us()
+    hw.mem_write32(TIMER10 + 0x40, 1)
+    let x1 = hw.mem_read32(TIMER10 + 0x540) & 0xFFFFFFFF
+    let grtc_us = g1 - g0
+    let xtal_us = ((x1 - x0) & 0xFFFFFFFF) / 32
+    line("grtc window us=", grtc_us)
+    line("crystal window us=", xtal_us)
+    // The difference is scaled in two steps so that it stays within 32 bits.
+    line("grtc error ppm=", (grtc_us - xtal_us) * 1000 / (xtal_us / 1000))
+
+// The RRAM block device through hal.block: its geometry, a block
+// erased, written, read back, and the blocks the device does not have.
+fn block_part() [hw, async, mutate]
+    let n = hal.block.count()
+    line("block count=", n)
+    line("block size=", hal.block.size())
+    let f = core.rt.future_new()
+    var rc = hal.block.erase_arm(0, f)
+    line("erase rc=", rc)
+    line("erase await=", core.rt.future_await(f))
+    var erased = 0
+    for i in 0..512
+        if hal.block.buf_get(i) == 0xFF
+            erased = erased + 1
+    line("erased buffer bytes=", erased)
+    for i in 0..512
+        hal.block.buf_set(i, (i * 7 + 3) & 0xFF)
+    let g = core.rt.future_new()
+    rc = hal.block.write_arm(0, g)
+    line("write rc=", rc)
+    line("write await=", core.rt.future_await(g))
+    for i in 0..512
+        hal.block.buf_set(i, 0)
+    let h = core.rt.future_new()
+    rc = hal.block.read_arm(0, h)
+    line("read rc=", rc)
+    line("read await=", core.rt.future_await(h))
+    var same = 0
+    for i in 0..512
+        if hal.block.buf_get(i) == (i * 7 + 3) & 0xFF
+            same = same + 1
+    line("read back bytes=", same)
+    let k = core.rt.future_new()
+    rc = hal.block.read_arm(n, k)
+    line("read past the end await=", core.rt.future_await(k))
+
+fn main() [hw, async, mutate]
+    bsp.board.init()
+    hal.uart.write("board_hal_probe start\n")
+    hal.timer.delay_ms(500)
+    gpio_part()
+    timer_part()
+    grtc_vs_crystal_part()
+    block_part()
+    system_init_part()
+    line("board_hal_probe done", 0)
+    while true
+        hal.timer.delay_ms(REPORT_MS)
+        system_init_part()
+        line("board_hal_probe done", 0)

@@ -1,0 +1,109 @@
+// nrf52_radio — the registers of the nRF52840's 2.4 GHz RADIO, of the TIMER that
+// stamps its events and of the PPI that connects the two, as the Link Layer's radio
+// backend (`radio_nrf52.nv`) reads and writes them.
+//
+// The RADIO is the one the nRF54L derives from: the same task and event
+// names, the same MODE values for LE 1M, LE 2M and the two codings of LE Coded
+// (Ble_LR125Kbit, Ble_LR500Kbit), and the same packet registers (PCNF0, PCNF1, BASE0,
+// PREFIX0, CRCCNF, CRCPOLY, CRCINIT).  The differences the backend has to know are
+// the offsets (the nRF52 registers sit in a 0x500 block with the events at 0x100, the nRF54
+// ones at 0xE00 and 0x200), the SHORTS bit positions, TXPOWER's values (a signed octet in dBm),
+// the ramp-up mode in MODECNF0 and not in TIMING, the interframe space register TIFS at
+// 0x544, and the event system: tasks and events meet through the PPI, a table of channels that
+// each connect one event register to one task register by address, in place of the
+// publish and subscribe registers of the DPPI.
+//
+// The registers are those of the nRF52840 Product Specification, chapters RADIO, TIMER and
+// PPI; the offsets agree with the SVD of the board package (`nrf52840-dk/src/bsp.nv`).
+
+pub peripheral type Nrf52RadioRegs
+    register TASKS_TXEN at 0x0 : u32
+    register TASKS_RXEN at 0x4 : u32
+    register TASKS_START at 0x8 : u32
+    register TASKS_STOP at 0xC : u32
+    register TASKS_DISABLE at 0x10 : u32
+    register TASKS_RSSISTART at 0x14 : u32
+    register TASKS_RSSISTOP at 0x18 : u32
+    register EVENTS_READY at 0x100 : u32
+    register EVENTS_ADDRESS at 0x104 : u32
+    register EVENTS_PAYLOAD at 0x108 : u32
+    register EVENTS_END at 0x10C : u32
+    register EVENTS_DISABLED at 0x110 : u32
+    register EVENTS_RSSIEND at 0x11C : u32
+    register EVENTS_CRCOK at 0x130 : u32
+    register EVENTS_CRCERROR at 0x134 : u32
+    register EVENTS_PHYEND at 0x16C : u32
+    register SHORTS at 0x200 : u32
+    register CRCSTATUS at 0x400 : u32
+    register PDUSTAT at 0x414 : u32
+    register PACKETPTR at 0x504 : u32
+    register FREQUENCY at 0x508 : u32
+    register TXPOWER at 0x50C : u32
+    register MODE at 0x510 : u32
+    register PCNF0 at 0x514 : u32
+    register PCNF1 at 0x518 : u32
+    register BASE0 at 0x51C : u32
+    register PREFIX0 at 0x524 : u32
+    register TXADDRESS at 0x52C : u32
+    register RXADDRESSES at 0x530 : u32
+    register CRCCNF at 0x534 : u32
+    register CRCPOLY at 0x538 : u32
+    register CRCINIT at 0x53C : u32
+    register TIFS at 0x544 : u32
+    register RSSISAMPLE at 0x548 : u32
+    register STATE at 0x550 : u32
+    register DATAWHITEIV at 0x554 : u32
+    register MODECNF0 at 0x650 : u32
+
+// The TIMER the backend uses as the Link Layer's clock: 32 bits, from the 16 MHz
+// peripheral clock.  CAPTURE copies the counter to CC[n].
+pub peripheral type Nrf52AirTimer
+    register TASKS_START at 0x0 : u32
+    register TASKS_STOP at 0x4 : u32
+    register TASKS_CLEAR at 0xC : u32
+    register TASKS_CAPTURE[4] at 0x40 stride 4 : u32
+    register MODE at 0x504 : u32
+    register BITMODE at 0x508 : u32
+    register PRESCALER at 0x510 : u32
+    register CC[4] at 0x540 stride 4 : u32
+
+// The PPI: channel `n` runs the task at TEP[n] when the event at EEP[n] is raised, once
+// the channel's bit in CHEN is set.
+pub peripheral type Nrf52AirPpi
+    register CHENSET at 0x504 : u32
+    register CHENCLR at 0x508 : u32
+    register CH_EEP[20] at 0x510 stride 8 : u32
+    register CH_TEP[20] at 0x514 stride 8 : u32
+
+// The base addresses of the peripherals.
+pub const RADIO_BASE = 0x40001000
+pub const TIMER0_BASE = 0x40008000
+pub const PPI_BASE = 0x4001F000
+
+// The RADIO's STATE register: the state the radio rests in.
+pub const RADIO_DISABLED = 0
+
+// SHORTS bits (nRF52840 Product Specification, RADIO, SHORTS): READY starts the
+// packet; END disables the radio; DISABLED starts the transmitter or the receiver, which the
+// radio itself delays by TIFS; the access address starts the signal strength sample and
+// DISABLED stops it.
+pub const SHORT_READY_START = 1
+pub const SHORT_END_DISABLE = 2
+pub const SHORT_DISABLED_TXEN = 4
+pub const SHORT_DISABLED_RXEN = 8
+pub const SHORT_ADDRESS_RSSISTART = 16
+pub const SHORT_DISABLED_RSSISTOP = 256
+
+// The centre frequency of channel `ch` in MHz: the advertising channels 37, 38 and 39 are
+// 2402, 2426 and 2480; data channel n is 2404 + 2n for n up to 10 and 2406 + 2n above.
+@no_alloc
+pub fn channel_mhz(ch: Int) -> Int
+    if ch == 37
+        return 2402
+    if ch == 38
+        return 2426
+    if ch == 39
+        return 2480
+    if ch <= 10
+        return 2404 + 2 * ch
+    2406 + 2 * ch

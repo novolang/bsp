@@ -1,0 +1,23 @@
+// The nRF52832-DK package's build probe.
+//
+// It drives the board's first LED through `bsp.board` and prints the
+// pin's number, then ends, so the same source also runs to completion
+// on the emulated nRF52 machine, `nrf52-qemu`, which prints that
+// machine's pin.
+
+// Writes `<label><n>` and a newline, `n` below 100.
+
+fn pin(label: Str, n: Int) [hw]
+    hal.uart.write(label)
+    if n >= 10
+        hal.uart.write_byte(48 + n / 10)
+    hal.uart.write_byte(48 + n % 10)
+    hal.uart.write("\n")
+
+fn main() [hw]
+    bsp.board.init()
+    let led = bsp.board.led1()
+    hal.gpio.mode(led, 1)
+    hal.gpio.set(led, 1)
+    pin("led1=", led)
+    hal.uart.write("probe done\n")

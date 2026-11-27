@@ -1,0 +1,19 @@
+// uart_echo_poll: the UART echo probe of the async yardstick, the polling
+// form.
+//
+// The same echo as uart_echo_wfi.nv, with the read done by polling
+// `hal.uart.try_read_byte` in a loop that never gives the core up. This is
+// the row the interrupt form is compared with: the core is awake for the
+// whole burst and for the time between bursts.
+//
+// tests/uart_echo.sh replaces the line `const BAUD = ...` below for the
+// rate under test.
+
+const BAUD = 115200
+
+fn main() [hw]
+    hal.uart.init(BAUD)
+    loop
+        let b = hal.uart.try_read_byte()
+        if b >= 0
+            hal.uart.write_byte(b)

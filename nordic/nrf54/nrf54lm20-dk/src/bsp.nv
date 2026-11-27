@@ -1,0 +1,64 @@
+// orbit/bsp/nordic/nrf54/nrf54lm20-dk/src/bsp.nv
+//
+// The nrf54lm20-dk board.  Its chip is the package `nrf54lm20a`, in `chips/`
+// beside this package's directory: the clock, the interrupt lines, the
+// peripherals and the hooks that drive them.  The build reads the chip's
+// src/chip.nv and this file as one board layer.  This file holds what is
+// around the chip: the pins of the `board` block.
+bsp Nrf54lm20dk
+    chip          "nrf54lm20a"
+
+    // hand-edit board begin: the SVD does not describe the board's pins
+    // PCA10184 wiring (nRF54LM20 DK hardware user guide).  The LEDs are
+    // active high, buffered by a transistor and powered by the nPM1300;
+    // the buttons are active low with no external pull-up.  Pin numbers
+    // are 32 x port + n, as the PSEL registers take them (P1.22 is 54).
+    // The debug UART is VCOM0, UARTE30 on P0.06 to P0.09.
+    board
+        led1     54
+        led2     57
+        led3     59
+        led4     60
+        // 1 for a board whose LEDs light when the pin is low.  The Controller image reads it (controller/chip/status_leds.nv).
+        led_active_low 0
+        button1  58
+        button2  41
+        button3  40
+        button4  5
+        uart_txd 6
+        uart_rxd 7
+        uart_rts 8
+        uart_cts 9
+        // The antenna elements of Channel Sounding the board carries (`cs_ants`: one on the DK, whose trace antenna has no switch) and the selects that would switch them,
+        // one pin for each element, the pin of the selected element high and the others low: P1.10, P1.11, P1.12
+        // and P1.14, which the DK hardware user guide lists with no function and wires to the expansion header.  The DK has one trace antenna and no switch;
+        // a board with an antenna switch wires its selects to the pins it names here.  The radio's own DFE pins (RADIO[0] to RADIO[6], P1.15 to P1.21) are
+        // not used: on this DK P1.16 to P1.19 carry the debugger's second UART and P1.20 and P1.21 the 32 kHz crystal, and DFE switches on the end of a packet
+        // and not on the slots of a tone.
+        cs_ants  1
+        // Whether the capability record of Channel Sounding offers CS_SYNC on LE 2M (1) or LE 1M alone (0).  The backend runs LE 2M, but a Controller that offers it plans
+        // the steps of a procedure with 14.5 ms subevents differently (28 steps instead of 31, and its later subevents fail), so the record offers it only where this is 1
+        // (planning/BLE-CS-NRF54-BRINGUP.md, section 8).
+        cs_sync_2m 0
+        cs_ant0  42
+        cs_ant1  43
+        cs_ant2  44
+        cs_ant3  46
+        // The I2C bus of `hal.i2c`, TWIM22, on P1.03 (SDA) and P1.04 (SCL),
+        // and the SPI bus of `hal.spi`, SPIM21, on P1.07 (SCK), P1.06 (MOSI)
+        // and P1.05 (MISO).  The DK has no I2C or SPI header of its own: every
+        // pin of ports 1 and 3 is on a pin header (DK hardware user guide, pin
+        // maps), and these are on port 1, which the serial instances 20 to 24
+        // take their pins from, and on the expansion board header (P17), with
+        // the clock pins (SCL and SCK) among the ones the chip's pin assignment
+        // table marks.  None is one of the Channel Sounding antenna selects
+        // above, a button, an LED or the debugger's UART.  The two instances
+        // have interrupt lines of their own (SERIAL22 and SERIAL21), so neither
+        // bus switches the other.  The DK has no I2C pull-ups, and `hal.i2c`
+        // switches the chip's on.
+        i2c_sda  35
+        i2c_scl  36
+        spi_sck  39
+        spi_mosi 38
+        spi_miso 37
+    // hand-edit board end

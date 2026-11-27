@@ -1,0 +1,248 @@
+// nrf_rtc_clock — the microseconds since start-up on an RTC of Nordic's
+// nRF52, for delays and tick counts, kept on the 32.768 kHz clock.
+//
+// The board's clock is a TIMER (nrf_uptime_clock.nv) unless the manifest's
+// `[power]` table says `timebase = "rtc"`: a TIMER keeps the 16 MHz clock
+// running while it counts, 418 uA on the internal oscillator by the
+// nRF52840 data sheet's TIMER row, which no program that sleeps for its
+// battery's sake can afford.  The RTC counts the low-frequency clock alone
+// and the RTC chapter says it "is able to run while the HFCLK is OFF", so
+// an image on this clock holds no high-frequency clock while it sleeps.
+//
+// RESOLUTION.  The RTC counts 32,768 times a second, 30.52 us a count, with
+// PRESCALER 0.  `ticks_us` and `ticks_ms` answer the count converted to
+// microseconds, so they move in steps of 30.52 us and never run backwards.
+// A wait cannot be finer than the count: `delay_us` waits at least the
+// microseconds asked, rounded up to whole counts, and at most one count
+// more (61 us above the request at the most, 30.5 us on average), so a wait
+// of 10 us takes one to two counts, 30.5 to 61 us.  A driver that needs a
+// wait that is both short and exact, a few microseconds of a bit-banged
+// protocol, takes its time from a clock of its own and not from this one;
+// the drivers of the tree wait longer than that (the USB device's write
+// polls 50 us, a wait that this clock stretches to 61 us at the most).
+//
+// THE COUNT.  The counter is 24 bits and wraps every 512 s.  The count's
+// wraps are kept as the nrf_uptime_clock does: the RTC's interrupt counts
+// half periods, COMPARE[0] at half the range and OVRFLW at the wrap, and
+// a reading takes the number of halves first and the counter after it; the
+// exclusive-or of the counter's top bit with the number's parity then gives
+// the right time whether or not an interrupt has run since the counter
+// passed a boundary.  The number of halves is kept in CC[1], which no
+// compare uses, 24 bits and so 136 years.  The line runs at the lowest
+// priority and wakes the core twice in 512 s, which is the clock's whole
+// cost in sleep.
+//
+// THE START.  The counter runs on the 32.768 kHz clock, which the first
+// reading starts from the crystal when nothing has (LFCLKSRC 1, as the
+// family runtime's `clock_lf_start`), and waits for: the crystal takes up
+// to 250 ms to start, so the first reading, which the family runtime's
+// SystemInit makes, waits that long once, at most LF_SPINS reads of the
+// state register, and the count starts when the clock runs, which is the
+// moment the crystal has started and not the reset.  A board without the
+// crystal, whose clock never runs, goes on after the bound with a counter
+// that does not count, and every wait on it never ends; both nRF52 DKs
+// carry the crystal, and a board that does not names the TIMER clock.  A
+// clock that runs already, one the program started
+// from the RC oscillator first, is used as it is: the source cannot change
+// while it runs.  A reset leaves the RTC's registers as they were, so the
+// start is recorded in a byte of RAM, which the reset clears, and it clears
+// the counter and the half count itself.
+//
+// Errata: none of the nRF52840's or the nRF52832's concerns an RTC started
+// and left running.
+
+use core.rt
+
+// The RTC's registers, offsets from its base.
+let RTCC_TASKS_START = 0x000
+let RTCC_TASKS_CLEAR = 0x008
+let RTCC_EVENTS_OVRFLW = 0x104
+let RTCC_EVENTS_COMPARE0 = 0x140
+let RTCC_INTENSET = 0x304
+let RTCC_INTENCLR = 0x308
+let RTCC_COUNTER = 0x504
+let RTCC_PRESCALER = 0x508
+let RTCC_CC0 = 0x540
+let RTCC_CC1 = 0x544
+
+// INTENSET and INTENCLR bits: OVRFLW, and COMPARE[0].
+let RTCC_INT_OVRFLW = 0x2
+let RTCC_INT_COMPARE0 = 0x10000
+
+// The counter's range is 24 bits, half of it is where COMPARE[0] sits.
+let RTCC_HALF = 0x800000
+
+// The CLOCK block's registers, offsets from its base.
+let RTCC_CLOCK_LFCLKSTART = 0x008
+let RTCC_CLOCK_LFCLKRUN = 0x414
+let RTCC_CLOCK_LFCLKSTAT = 0x418
+let RTCC_CLOCK_LFCLKSRC = 0x518
+let RTCC_LFCLKSRC_XTAL = 1
+let RTCC_LFCLKSTAT_STATE = 0x10000
+
+// Reads of the clock's state the first reading waits for the 32.768 kHz
+// clock: the crystal starts in up to 250 ms, and a read of a peripheral
+// register takes two cycles of the core's clock at least, so the bound is
+// more than that at 64 MHz.
+let LF_SPINS = 8000000
+
+// 15625 / 512 microseconds a count.
+let RTCC_US_NUM = 15625
+let RTCC_US_DEN = 512
+
+// Whether the clock has started this run (1) or not (0).
+static RTCC_READY : [u8; 1]
+
+// The counts in `us` microseconds, rounded up.
+@no_alloc
+@wrapping
+fn rtc_counts_for_us(us: Int) -> Int
+    (us * RTCC_US_DEN + RTCC_US_NUM - 1) / RTCC_US_NUM
+
+// The microseconds in `counts` counts, rounded down.
+@no_alloc
+@wrapping
+fn rtc_us_of_counts(counts: Int) -> Int
+    counts * RTCC_US_NUM / RTCC_US_DEN
+
+// The counts since the start, from `halves` (the number of half periods
+// the interrupt has counted) and `c` (the counter read after it).  The
+// exclusive-or of the counter's top bit with the parity of `halves` takes
+// the right side of a boundary the interrupt has not yet run for.
+@no_alloc
+@wrapping
+fn rtc_extend(halves: Int, c: Int) -> Int
+    halves * RTCC_HALF + (c ^ ((halves & 1) * RTCC_HALF))
+
+// An RTC on the 32.768 kHz clock, as the board names it:
+// `NrfRtcClock { base: 0x40011000, clock: 0x40000000, irq: 17 }` is RTC1 on
+// an nRF52832 or an nRF52840.  `base` is the RTC's address, `clock` the
+// CLOCK block's and `irq` the RTC's interrupt line.  RTC0 is the BLE
+// controller's and RTC2 the idle task's (nrf_rtc_sleep.nv).
+pub @value
+struct NrfRtcClock
+    base: Int
+    clock: Int
+    irq: Int
+
+impl NrfRtcClock
+    // Starts the 32.768 kHz clock from the crystal unless it runs and
+    // waits for it, then brings the RTC up with its two interrupts, the
+    // line at the lowest priority and enabled, the counter and the half
+    // count cleared, and starts the counter.
+    @no_alloc
+    @wrapping
+    fn start(self) [hw]
+        let clock = self.clock
+        if (hw.mmio_read(clock + RTCC_CLOCK_LFCLKSTAT, 32) & RTCC_LFCLKSTAT_STATE) == 0
+            if (hw.mmio_read(clock + RTCC_CLOCK_LFCLKRUN, 32) & 1) == 0
+                hw.mmio_write(clock + RTCC_CLOCK_LFCLKSRC, 32, RTCC_LFCLKSRC_XTAL)
+                hw.mmio_write(clock + RTCC_CLOCK_LFCLKSTART, 32, 1)
+            var spins = 0
+            while (hw.mmio_read(clock + RTCC_CLOCK_LFCLKSTAT, 32) & RTCC_LFCLKSTAT_STATE) == 0 and spins < LF_SPINS
+                spins = spins + 1
+        let b = self.base
+        hw.mmio_write(b + RTCC_PRESCALER, 32, 0)
+        hw.mmio_write(b + RTCC_CC0, 32, RTCC_HALF)
+        hw.mmio_write(b + RTCC_CC1, 32, 0)
+        hw.mmio_write(b + RTCC_EVENTS_COMPARE0, 32, 0)
+        hw.mmio_write(b + RTCC_EVENTS_OVRFLW, 32, 0)
+        hw.mmio_write(b + RTCC_INTENSET, 32, RTCC_INT_COMPARE0 + RTCC_INT_OVRFLW)
+        let irq = self.irq
+        hw.mmio_write(0xE000E400 + irq, 8, 0xFF)
+        hw.mmio_write(0xE000E280 + (irq / 32) * 4, 32, int.shl(1, irq & 31))
+        hw.mmio_write(0xE000E100 + (irq / 32) * 4, 32, int.shl(1, irq & 31))
+        hw.mmio_write(b + RTCC_TASKS_CLEAR, 32, 1)
+        hw.mmio_write(b + RTCC_TASKS_START, 32, 1)
+        hw.mem_write8(addr_of(RTCC_READY), 1)
+
+    // The counts since the counter started.
+    @no_alloc
+    @wrapping
+    fn now_counts(self) -> Int [hw]
+        if hw.mem_read8(addr_of(RTCC_READY)) == 0
+            self.start()
+        let b = self.base
+        let halves = hw.mmio_read(b + RTCC_CC1, 32)
+        let c = hw.mmio_read(b + RTCC_COUNTER, 32)
+        rtc_extend(halves, c)
+
+    // Microseconds since the counter started, in steps of 30.52 us.
+    @no_alloc
+    fn now_us(self) -> Int [hw]
+        rtc_us_of_counts(self.now_counts())
+
+    // At least `us` microseconds, in whole counts: the counts the time
+    // takes rounded up, and one more, since the first reading may stand
+    // anywhere in its count.
+    @no_alloc
+    fn delay_us(self, us: Int) [hw]
+        if us > 0
+            let end = self.now_counts() + rtc_counts_for_us(us) + 1
+            while self.now_counts() < end
+                pass
+
+    @no_alloc
+    fn delay_ms(self, ms: Int) [hw]
+        self.delay_us(ms * 1000)
+
+    @no_alloc
+    fn ticks_ms(self) -> Int [hw]
+        self.now_us() / 1000
+
+    @no_alloc
+    fn ticks_us(self) -> Int [hw]
+        self.now_us()
+
+    // A deadline the clock spins out: the arm waits the interval and
+    // resolves the caller's Future with 0 before it returns, so the core
+    // does not sleep and `deadline_irqs` is 0, the true answer.
+    @no_alloc
+    fn after_us_arm(self, us: Int, f: Future) -> Int [hw, mutate]
+        self.delay_us(us)
+        core.rt.future_set(f, 0)
+        0
+
+    @no_alloc
+    fn deadline_disarm(self) -> Bool
+        false
+
+    @no_alloc
+    fn deadline_irqs(self) -> Int
+        0
+
+    // The RTC's interrupt: one more half for each of the two events, each
+    // event cleared and read back first, since on the Cortex-M4 a write to
+    // a peripheral can still be in flight when the handler exits, and an
+    // event still set raises the interrupt again (nRF52840 Product
+    // Specification v1.7, Peripheral interface).
+    @no_alloc
+    fn on_interrupt(self) [hw]
+        let b = self.base
+        if hw.mmio_read(b + RTCC_EVENTS_COMPARE0, 32) != 0
+            hw.mmio_write(b + RTCC_EVENTS_COMPARE0, 32, 0)
+            let _ = hw.mmio_read(b + RTCC_EVENTS_COMPARE0, 32)
+            hw.mmio_write(b + RTCC_CC1, 32, hw.mmio_read(b + RTCC_CC1, 32) + 1)
+        if hw.mmio_read(b + RTCC_EVENTS_OVRFLW, 32) != 0
+            hw.mmio_write(b + RTCC_EVENTS_OVRFLW, 32, 0)
+            let _ = hw.mmio_read(b + RTCC_EVENTS_OVRFLW, 32)
+            hw.mmio_write(b + RTCC_CC1, 32, hw.mmio_read(b + RTCC_CC1, 32) + 1)
+
+// What the clock needs from the clocks: the low-frequency clock and nothing
+// else.  The RTC counts for the life of the program, so a `suspend` has
+// nothing to stop: the clock keeps its time through one, which is the
+// point of a timebase on the low-frequency clock, and `resume` has
+// nothing to start.  The clock takes no hold: the low-frequency clock runs
+// whatever a program holds, and the start must stay free of the counts, as
+// SystemInit reaches it.
+impl Powered for NrfRtcClock
+    fn pins(self) -> Int
+        int.shl(1, core.power.LF)
+
+    @no_alloc
+    fn suspend(self) [hw, mutate]
+        pass
+
+    @no_alloc
+    fn resume(self) [hw, mutate]
+        pass

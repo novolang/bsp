@@ -1,0 +1,29 @@
+// uart_echo — the DK's VCOM0 echo: UARTE30 at 115200 baud, hardware
+// flow control, the 32 MHz crystal started by the runtime's serial
+// init.  Built with `--hci-uart=physical`, so the byte methods of
+// `hal.uart` drive the UARTE; `hal.uart.write` of a string stays on the
+// log transport, RTT.  The program writes a banner byte by byte, then
+// answers every byte it receives with the same byte; tests/run.sh
+// sends a string through the COM port and compares what comes back.
+
+
+fn banner() [hw]
+    hal.uart.write_byte('e')
+    hal.uart.write_byte('c')
+    hal.uart.write_byte('h')
+    hal.uart.write_byte('o')
+    hal.uart.write_byte(' ')
+    hal.uart.write_byte('r')
+    hal.uart.write_byte('e')
+    hal.uart.write_byte('a')
+    hal.uart.write_byte('d')
+    hal.uart.write_byte('y')
+    hal.uart.write_byte('\n')
+
+fn main() [hw]
+    bsp.board.init()
+    hal.uart.init(115200)
+    banner()
+    while true
+        let b = hal.uart.read_byte()
+        hal.uart.write_byte(b)

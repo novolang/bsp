@@ -1,0 +1,266 @@
+# power.toml of the nRF52 family runtime: the currents of the chip's states,
+# each row with the table or document it was read from, and a row for each
+# driver type of the family.  `novo power` reads it
+# (docs/stdlib/power.md#the-tables); a row without a `source` is refused.
+#
+# The family holds two chips, the nRF52840 (nRF52840-DK) and the nRF52832
+# (nRF52832-DK).  Each has a `[chip.<id>]` table and `[chip.<id>.state.<row>]`
+# rows of its own; the board's `[bsp] chip` name picks the set whose id it
+# starts with.  The `[state.<row>]` rows are shared by both chips and the
+# `[driver.<Type>]` rows are the family's.
+#
+# The nRF52840 rows are the nRF52840 Product Specification's, "Electrical
+# specification, Current consumption", read on docs.nordicsemi.com on
+# 2026-11-19 and 2026-11-20 (planning/POWER-MANAGEMENT.md, section 2.2).
+#
+# The nRF52832 rows are the nRF52832 Product Specification's, "Current
+# consumption scenarios" and "Electrical specification" of the chapter
+# "Power and clock management", read on docs.nordicsemi.com on 2026-11-22.
+# The specification states one set of conditions for all of them, VDD 3 V,
+# 25 degrees C, the DC/DC regulator, and gives no figure for the LDO.  It has
+# no TIMER, CPU or SAADC row; the one row of those the board's clock needs
+# is the nRF52840's and says sibling.  A row of the nRF5340 Product
+# Specification is a sibling row too.
+#
+# A row is a current in microamperes.  The rows are added: a duty row is
+# added to the rest, as planning/POWER-MANAGEMENT.md section 4.5 adds them.
+# A state named without its `_dcdc` or `_ldo` suffix stands for the pair of
+# rows, and the manifest's `[power] dcdc` picks one
+# (docs/stdlib/power.md#the-tables).
+
+[chip.nrf52840]
+name  = "nRF52840"
+spec  = "nRF52840 Product Specification, Electrical specification, Current consumption"
+# The state of an image that rests with every stated driver suspended.
+floor = "sleep_ram_on_rtc"
+
+[chip.nrf52832]
+name  = "nRF52832"
+spec  = "nRF52832 Product Specification, Power and clock management, Current consumption scenarios and Electrical specification"
+# The state of an image that rests with every stated driver suspended: a
+# computed row, since the specification has no row for the RTC with the RAM
+# retained.
+floor = "sleep_ram_on_rtc"
+
+# ── the nRF52840: Sleep (ION_*, IOFF_*) ──
+[chip.nrf52840.state.sleep_ram_off_event]
+ua     = 0.97
+source = "Sleep, ION_RAMOFF_EVENT: System ON, no RAM retention, wake on any event"
+
+[chip.nrf52840.state.sleep_ram_on_event]
+ua     = 2.35
+source = "Sleep, ION_RAMON_EVENT: System ON, 256 kB retained, wake on any event"
+
+[chip.nrf52840.state.sleep_ram_on_gpiote]
+ua     = 17.37
+source = "Sleep, ION_RAMON_GPIOTE: System ON, 256 kB retained, wake on a GPIOTE input in event mode"
+
+[chip.nrf52840.state.sleep_ram_on_gpioteport]
+ua     = 2.36
+source = "Sleep, ION_RAMON_GPIOTEPORT: System ON, 256 kB retained, wake on a GPIOTE PORT event"
+
+[chip.nrf52840.state.sleep_ram_off_rtc]
+ua     = 1.50
+source = "Sleep, ION_RAMOFF_RTC: System ON, no RAM retention, wake on the RTC running from the LFRC"
+
+[chip.nrf52840.state.sleep_ram_on_rtc]
+ua     = 3.16
+source = "Sleep, ION_RAMON_RTC: System ON, 256 kB retained, wake on the RTC running from the LFRC"
+
+[chip.nrf52840.state.off_ram_off_reset]
+ua     = 0.40
+source = "Sleep, IOFF_RAMOFF_RESET: System OFF, no RAM, wake on reset"
+
+[chip.nrf52840.state.off_ram_off_lpcomp]
+ua     = 0.86
+source = "Sleep, IOFF_RAMOFF_LPCOMP: System OFF, no RAM, wake on LPCOMP"
+
+[chip.nrf52840.state.off_ram_on_reset]
+ua     = 1.86
+source = "Sleep, IOFF_RAMON_RESET: System OFF, 256 kB retained, wake on reset"
+
+# ── the nRF52840: TIMER running (ITIMER*) ──
+[chip.nrf52840.state.timer_hfint]
+ua     = 418
+source = "TIMER running, ITIMER0: one TIMER at 1 MHz on the internal high-frequency oscillator"
+
+[chip.nrf52840.state.timer_hfxo]
+ua     = 646
+source = "TIMER running, ITIMER2: one TIMER at 1 MHz on the crystal"
+
+[chip.nrf52840.state.timer16_hfint]
+ua     = 595
+source = "TIMER running, ITIMER3: one TIMER at 16 MHz on the internal high-frequency oscillator"
+
+[chip.nrf52840.state.timer16_hfxo]
+ua     = 823
+source = "TIMER running, ITIMER4: one TIMER at 16 MHz on the crystal"
+
+[chip.nrf52840.state.hfxo_over_hfint]
+ua     = 228
+class  = "computed"
+source = "TIMER running, ITIMER2 less ITIMER0 (646 less 418 uA): what the crystal adds to a running TIMER"
+
+# ── the nRF52840: CPU running (ICPU*) ──
+[chip.nrf52840.state.cpu_run_hfxo_dcdc]
+ua     = 3300
+source = "CPU running, ICPU0: CoreMark at 64 MHz from flash, crystal, DC/DC"
+
+[chip.nrf52840.state.cpu_run_hfxo_ldo]
+ua     = 6300
+source = "CPU running, ICPU1: CoreMark at 64 MHz from flash, crystal, LDO"
+
+[chip.nrf52840.state.cpu_run_hfint_dcdc]
+ua     = 3100
+source = "CPU running, ICPU4: from flash on the internal oscillator, DC/DC"
+
+# ── the nRF52840: SAADC (ISAADC,RUN) and radio (IRADIO_*) ──
+[chip.nrf52840.state.saadc_run]
+ua     = 1240
+source = "SAADC active, ISAADC,RUN: sampling 16 ksps, crystal, DC/DC"
+
+[chip.nrf52840.state.radio_tx_0dbm_dcdc]
+ua     = 6400
+source = "Radio, IRADIO_TX1: TX at 0 dBm, 1 Mbps, DC/DC"
+
+[chip.nrf52840.state.radio_tx_0dbm_ldo]
+ua     = 10800
+source = "Radio, IRADIO_TX3: TX at 0 dBm, 1 Mbps, LDO"
+
+[chip.nrf52840.state.radio_rx_dcdc]
+ua     = 6260
+source = "Radio, IRADIO_RX0: RX at 1 Mbps, DC/DC"
+
+[chip.nrf52840.state.radio_rx_ldo]
+ua     = 10100
+source = "Radio, IRADIO_RX1: RX at 1 Mbps, LDO"
+
+# ── the nRF52832: Ultra-low power (ION_*, IOFF_*) ──
+# Conditions of the specification's Table 1: VDD 3 V, 25 degrees C, DC/DC.
+[chip.nrf52832.state.sleep_ram_off_event]
+ua     = 1.2
+source = "Electrical specification, Ultra-low power, ION_RAMOFF_EVENT: System ON, no RAM retention, wake on any event (Table 1 conditions: DC/DC; no LDO figure)"
+
+[chip.nrf52832.state.sleep_ram_on_event]
+ua     = 1.5
+source = "Electrical specification, Ultra-low power, ION_RAMON_EVENT: System ON, full RAM retention, wake on any event (Table 1 conditions: DC/DC; no LDO figure)"
+
+[chip.nrf52832.state.sleep_ram_off_rtc]
+ua     = 1.9
+source = "Electrical specification, Ultra-low power, ION_RAMOFF_RTC: System ON, no RAM retention, wake on RTC (Table 1 conditions: DC/DC; no LDO figure)"
+
+[chip.nrf52832.state.sleep_ram_on_rtc]
+ua     = 2.2
+class  = "computed"
+source = "ION_RAMON_EVENT (1.5 uA) plus what the RTC adds in ION_RAMOFF_RTC over ION_RAMOFF_EVENT (1.9 less 1.2 uA): the specification has no row for the RTC with the RAM retained"
+
+[chip.nrf52832.state.off_ram_off_reset]
+ua     = 0.3
+source = "Electrical specification, Ultra-low power, IOFF_RAMOFF_RESET: System OFF, no RAM retention, wake on reset (Table 1 conditions: DC/DC)"
+
+[chip.nrf52832.state.off_ram_off_gpio]
+ua     = 0.3
+source = "Electrical specification, Ultra-low power, IOFF_RAMOFF_GPIO: System OFF, no RAM retention, wake on GPIO (Table 1 conditions: DC/DC)"
+
+[chip.nrf52832.state.off_ram_off_lpcomp]
+ua     = 1.9
+source = "Electrical specification, Ultra-low power, IOFF_RAMOFF_LPCOMP: System OFF, no RAM retention, wake on LPCOMP (Table 1 conditions: DC/DC)"
+
+[chip.nrf52832.state.off_ram_off_nfc]
+ua     = 0.7
+source = "Electrical specification, Ultra-low power, IOFF_RAMOFF_NFC: System OFF, no RAM retention, wake on NFC field (Table 1 conditions: DC/DC)"
+
+[chip.nrf52832.state.off_ram_on_reset]
+ua     = 0.7
+source = "Electrical specification, Ultra-low power, IOFF_RAMON_RESET: System OFF, full 64 kB RAM retention, wake on reset (Table 1 conditions: DC/DC)"
+
+# ── the nRF52832: Radio (IRADIO_*) and Radio protocol configurations (IS*) ──
+# The clock is the crystal in every row.  The specification states the DC/DC
+# regulator and no LDO row, so a report on the LDO names no radio row.
+[chip.nrf52832.state.radio_tx_0dbm_dcdc]
+ua     = 7100
+source = "Electrical specification, Radio, IRADIO_TX0: TX at 0 dBm, 1 Mbps BLE, crystal, DC/DC (Table 1 conditions)"
+
+[chip.nrf52832.state.radio_tx_m40dbm_dcdc]
+ua     = 4100
+source = "Electrical specification, Radio, IRADIO_TX1: TX at -40 dBm, 1 Mbps BLE, crystal, DC/DC (Table 1 conditions)"
+
+[chip.nrf52832.state.radio_rx_dcdc]
+ua     = 6500
+source = "Electrical specification, Radio, IRADIO_RX0: RX at 1 Mbps BLE, crystal, DC/DC (Table 1 conditions)"
+
+[chip.nrf52832.state.radio_cpu_tx_0dbm_dcdc]
+ua     = 9200
+source = "Electrical specification, Radio protocol configurations, IS0: CPU running CoreMark from flash, radio TX at 0 dBm, 1 Mbps BLE, crystal, cache enabled, DC/DC (Table 1 conditions)"
+
+[chip.nrf52832.state.radio_cpu_rx_dcdc]
+ua     = 9200
+source = "Electrical specification, Radio protocol configurations, IS1: CPU running CoreMark from flash, radio RX, 1 Mbps BLE, crystal, cache enabled, DC/DC (Table 1 conditions)"
+
+# ── the nRF52832: the board clock ──
+# The specification has no TIMER row.  The board clock is TIMER1 and its
+# driver rests in this row, so the nRF52840's stands in for it.
+[chip.nrf52832.state.timer_hfint]
+ua     = 418
+class  = "sibling"
+source = "nRF52840 Product Specification, current consumption, TIMER running, ITIMER0: one TIMER at 1 MHz on the internal oscillator; the nRF52832 specification has no TIMER row"
+
+# ── shared by both chips: nRF5340 data sheet rows, siblings ──
+[state.uarte_rx_idle_hfint]
+ua     = 645
+class  = "sibling"
+source = "nRF5340 Product Specification, current consumption, IUARTE,IDLE0: UARTE receiver idle and started, without the crystal"
+
+[state.uarte_rx_idle_hfxo]
+ua     = 840
+class  = "sibling"
+source = "nRF5340 Product Specification, current consumption, IUARTE,IDLE1: UARTE receiver idle and started, with the crystal"
+
+[state.spim_2mbps_hfint]
+ua     = 935
+class  = "sibling"
+source = "nRF5340 Product Specification, current consumption, ISPIM0: SPIM at 2 Mbps on the internal oscillator"
+
+[state.twim_100kbps_hfint]
+ua     = 965
+class  = "sibling"
+source = "nRF5340 Product Specification, current consumption, ITWIM0: TWIM at 100 kbps on the internal oscillator"
+
+# ── the drivers of the family ──
+# `blocks` are the resources an image that reaches an opaque driver cannot
+# release; `[]` says the family knows the driver needs none.  `rests` is a
+# row added to the rest of an image that reaches the driver, for a driver
+# whose resource is held for the life of the program.
+
+# The board clock is TIMER1, which counts from reset and keeps a
+# high-frequency clock running while it counts; the driver's own comment
+# says so, and it is never stopped (nrf_uptime_clock.nv).  The data sheet's
+# TIMER row on the internal oscillator is the floor of every image of the
+# board (planning/POWER-MANAGEMENT.md, section 3).
+[driver.NrfUptimeClock]
+blocks = ["HFINT"]
+rests  = "timer_hfint"
+
+# The console's UARTE, `NrfSerial`, states its own facts (it pins the
+# crystal while its receiver runs), so it has no row here.
+
+# The USB device needs the crystal (nrf_usbd.nv, NrfHfClock).
+[driver.NrfUsbd]
+blocks = ["HFXO"]
+
+# The idle task's deadline runs on RTC2 on the low-frequency clock, which no
+# driver can release and which the sleep rows include.
+[driver.NrfRtcSleep]
+blocks = []
+
+# Registers and ports, and the flash controller: no clock of their own.
+[driver.NrfGpio]
+blocks = []
+
+[driver.NrfNvmc]
+blocks = []
+
+# The watchdog cannot be stopped once started; it runs on the low-frequency
+# clock, which the sleep rows include.
+[driver.NrfWdt]
+blocks = []

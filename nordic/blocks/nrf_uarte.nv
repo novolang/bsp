@@ -1,0 +1,488 @@
+// nrf_uarte — the UARTE, the UART with EasyDMA of Nordic's nRF52 and
+// nRF53 chips: transmit, receive, a receive an interrupt completes, and
+// a transmit of a whole buffer by DMA that an interrupt completes.
+//
+// The UARTE moves bytes between its pins and RAM by DMA: a transfer is
+// a RAM address, a byte count (MAXCNT) and a start task, and the end
+// event (ENDTX, ENDRX) says the count is done; RXD.AMOUNT says how many
+// bytes landed.  This driver moves one byte at a time, through two
+// one-byte buffers in RAM, which suits a console and an HCI link: the
+// receiver is started once by `init` and started again after each byte
+// is taken, so a byte that arrives between two reads waits in the
+// receive buffer.  A compiler fence stands between each buffer access
+// and the task or event that hands the buffer to EasyDMA or back, so
+// the compiler keeps the program's access on its side of the transfer;
+// neither chip's core caches RAM, so nothing more is needed.
+//
+// The registers are declared once, below, at their offsets in the
+// block (nRF52840 Product Specification § 6.34.9).  The nRF52840's and
+// the nRF52832's SVD files name them alike, which their legacy UARTs'
+// pin registers are not (`PSEL_TXD`, `PSELTXD`), so one driver serves
+// both chips.
+//
+// THE CRYSTAL'S HOLD.  The driver holds the crystal (`core.power.HFXO`,
+// docs/stdlib/power.md) for as long as it needs it: from the start of the
+// receiver in `init` until `stop_both` stops it, for each byte `write_byte`
+// sends, and from `write_arm` until the end of the last transfer.  A
+// manifest with a `[power]` table counts the holds and the idle task leaves
+// the crystal running while one stands; without the table the calls are
+// empty.  The two ends of the receiver's hold are the ends of the driver's
+// `Powered` impl below: `resume` starts the receiver and takes the hold
+// through `rx_arm`, which `init` also ends with, and `suspend` is
+// `stop_both`, which gives the hold back, and a disabled UARTE
+// (planning/POWER-MANAGEMENT.md, 4.2).
+//
+// `NrfSerial` holds the instance, the pins and the interrupt line the
+// board chooses, and implements embedded-hal-nv's `UartTx` and `UartRx`
+// over them.  A receive armed through `read_arm` completes from the
+// UARTE's end-of-receive interrupt: the runtime's handler calls
+// `on_interrupt`, which reads RXD.AMOUNT and the byte and resolves the
+// caller's Future.  A transmit started through `write_arm` hands
+// EasyDMA the buffer itself, at most 255 bytes a transfer (the
+// nRF52832's TXD.MAXCNT is eight bits wide), and the end-of-transmit
+// interrupt starts the next transfer until the buffer is sent, then
+// resolves the caller's Future.  The arms, their inverse and the
+// handler are the driver's own methods, not an implementation of
+// `AsyncRead`: they keep the armed Future in module state, which is
+// `[mutate]`, and a call through a trait-typed parameter (`src:
+// AsyncRead`) is charged the effects of every implementation in the
+// program, so an implementation here would charge `[mutate]` to every
+// program on the board that takes an `AsyncRead`.  The board's handle,
+// `BoardUart`, reaches them through the hooks.
+
+use core.rt
+use embedded_hal
+use nrf_gpio
+
+pub peripheral type NrfUarte
+    register TASKS_STARTRX at 0x0 : u32
+    register TASKS_STARTTX at 0x8 : u32
+    register EVENTS_ENDRX at 0x110 : u32
+    register EVENTS_ENDTX at 0x120 : u32
+    register EVENTS_ERROR at 0x124 : u32
+    register INTENSET at 0x304 : u32
+    register INTENCLR at 0x308 : u32
+    register ERRORSRC at 0x480 : u32
+    register ENABLE at 0x500 : u32
+    register PSEL_RTS at 0x508 : u32
+    register PSEL_TXD at 0x50C : u32
+    register PSEL_CTS at 0x510 : u32
+    register PSEL_RXD at 0x514 : u32
+    register BAUDRATE at 0x524 : u32
+    register RXD_PTR at 0x534 : u32
+    register RXD_MAXCNT at 0x538 : u32
+    register RXD_AMOUNT at 0x53C : u32
+    register TXD_PTR at 0x544 : u32
+    register TXD_MAXCNT at 0x548 : u32
+    register CONFIG at 0x56C : u32
+
+// The two one-byte DMA buffers.  EasyDMA reads and writes RAM only, so
+// a byte to send is copied here first.
+static UARTE_RX_BYTE : [u8; 1]
+static UARTE_TX_BYTE : [u8; 1]
+
+// Whether the byte `try_write_byte` started is in the transmitter (1) or not (0): it has left when ENDTX is raised.  A byte of RAM read and
+// written through `hw`, so the transmit methods of the `UartTx` trait keep their row `[hw]`.
+static UARTE_TX_BUSY : [u8; 1]
+
+// Whether the receiver the driver started holds the crystal (1) or not
+// (0), kept by `core.power.hold_flag`: a byte of RAM, so the methods of the
+// `UartTx` trait keep their row `[hw]`.
+static UARTE_RX_HELD : [u8; 1]
+
+// The tasks and events `stop_both` uses, offsets from the instance's base
+// (nRF52840 Product Specification, UARTE, register map): STOPRX, STOPTX,
+// and the events RXTO and TXSTOPPED, which say the receiver and the
+// transmitter have stopped.  The reads of the events a stop waits for are
+// at most STOP_SPINS: a stop that never raises its event leaves the wait
+// at that bound, and the UARTE is disabled whatever the receiver did.
+let TASKS_STOPRX_OFF = 0x004
+let TASKS_STOPTX_OFF = 0x00C
+let EVENTS_RXTO_OFF = 0x144
+let EVENTS_TXSTOPPED_OFF = 0x158
+let STOP_SPINS = 200000
+
+// The receive an interrupt is to complete: armed or not, the caller's
+// Future, and the count of interrupts taken.  One receive at a time,
+// because the UARTE has one receiver.
+var rx_armed = false
+var rx_target: ?Future = None
+var rx_irqs = 0
+
+// INTEN's ENDRX bit.
+let ENDRX_BIT = 16
+
+// The transmit an interrupt is to complete: armed or not, the caller's
+// Future, the address of the next byte to hand EasyDMA and the bytes
+// left after the transfer under way.  One transmit at a time, because
+// the UARTE has one transmitter.
+var tx_armed = false
+var tx_target: ?Future = None
+var tx_next = 0
+var tx_left = 0
+
+// The buffer of the last transmit, held so EasyDMA never reads memory
+// the program has given back: the caller's last use of it may be the
+// call that starts the transmit.  The next transmit lets it go, in the
+// program's context rather than the interrupt's.
+var tx_data: ?Bytes = None
+
+// INTEN's ENDTX bit, and the most bytes one transfer moves on every
+// UARTE this driver serves.
+let ENDTX_BIT = 256
+let TX_CHUNK = 255
+
+// A serial port on one UARTE.  `rts` and `cts` are the flow-control
+// pins, or -1 for a pin not connected.  `flow` is 1 for hardware flow
+// control, with which the UARTE holds a byte until CTS lets it go and
+// raises RTS while it cannot take one, and 0 for none.  `irq` is the
+// UARTE's interrupt line on the chip, which `read_arm` enables.  `gpio`
+// is the port the receive pin is on.
+pub @value
+struct NrfSerial
+    uarte: NrfUarte
+    gpio: NrfGpio
+    txd: Int
+    rxd: Int
+    rts: Int
+    cts: Int
+    flow: Int
+    irq: Int
+
+// A PSEL value: the pin, or 0xFFFFFFFF (bit 31, CONNECT, set) for a pin
+// not connected, which is -1 cut to the register's 32 bits.
+@no_alloc
+fn psel(pin: Int) -> Int
+    pin & 0xFFFFFFFF
+
+impl UartTx for NrfSerial
+    // Connects the pins, sets the rate (115200 baud, or 1 Mbaud for any
+    // other rate), enables the UARTE (ENABLE 8) and starts the
+    // receiver.  The receive pin's input buffer is connected first
+    // (PIN_CNF 0, an input with no pull), which the peripheral does not
+    // do itself.
+    @no_alloc
+    fn init(self, baud: Int) [hw]
+        self.uarte.enable_write(0)
+        self.gpio.port_of(self.rxd).pin_cnf_write(self.rxd & 31, 0)
+        self.uarte.psel_txd_write(psel(self.txd))
+        self.uarte.psel_rxd_write(psel(self.rxd))
+        self.uarte.psel_rts_write(psel(self.rts))
+        self.uarte.psel_cts_write(psel(self.cts))
+        if baud == 115200
+            self.uarte.baudrate_write(0x01D60000)
+        else
+            self.uarte.baudrate_write(0x10000000)
+        self.uarte.config_write(self.flow)
+        self.uarte.enable_write(8)
+        self.rx_arm()
+
+    // One byte through the transmit buffer, waiting for ENDTX.  A
+    // transmit `write_arm` started goes first: the byte waits while its
+    // end-of-transmit interrupt is enabled, which the interrupt turns off
+    // when it has sent the last of it.
+    @no_alloc
+    fn write_byte(self, b: Int) [hw]
+        core.power.hold(core.power.HFXO)
+        while (self.uarte.intenset_read() & ENDTX_BIT) != 0
+            pass
+        // A byte `try_write_byte` started shares the buffer: it goes first.
+        if hw.mem_read8(addr_of(UARTE_TX_BUSY)) != 0
+            while self.uarte.events_endtx_read() == 0
+                pass
+            self.uarte.events_endtx_write(0)
+            hw.mem_write8(addr_of(UARTE_TX_BUSY), 0)
+            core.power.release(core.power.HFXO)
+        hw.mem_write8(addr_of(UARTE_TX_BYTE), b)
+        self.uarte.txd_ptr_write(addr_of(UARTE_TX_BYTE))
+        self.uarte.txd_maxcnt_write(1)
+        self.uarte.events_endtx_write(0)
+        // EasyDMA reads the buffer when the task starts it, so the
+        // byte's store must not move past the start.
+        hw.compiler_fence()
+        self.uarte.tasks_starttx_write(1)
+        while self.uarte.events_endtx_read() == 0
+            pass
+        self.uarte.events_endtx_write(0)
+        core.power.release(core.power.HFXO)
+
+impl UartRx for NrfSerial
+    @no_alloc
+    fn read_byte(self) -> Int [hw]
+        while true
+            match self.try_read_byte()
+                Some(b) => return b
+                None => ()
+
+    // The byte the receiver has taken, if ENDRX says one landed; the
+    // receiver is started again for the next.
+    @no_alloc
+    fn try_read_byte(self) -> ?Int [hw]
+        if self.uarte.events_endrx_read() == 0
+            return None
+        self.uarte.events_endrx_write(0)
+        // ENDRX says EasyDMA has written the buffer, so the byte's read
+        // must not move ahead of the event's.
+        hw.compiler_fence()
+        let b = hw.mem_read8(addr_of(UARTE_RX_BYTE))
+        // The receiver starts again only once the byte has been read.
+        hw.compiler_fence()
+        self.uarte.tasks_startrx_write(1)
+        Some(b)
+
+// What the UARTE needs from the clocks.  It pins the crystal while the
+// receiver runs or a transmit is in flight (nRF52840 Product
+// Specification, UARTE: "the external crystal oscillator must be enabled
+// to obtain sufficient clock accuracy for stable communication").  Its
+// registers keep their values with ENABLE at 0, as Zephyr's driver relies
+// on (the `keeps_state` default).  The crystal starts in about 360 us from
+// cold (the family runtime's figure), which is the `wake_us`; not measured
+// on the chip.
+// cov: skip — runs only where a program suspends the UARTE; the probe's image has no [power] table, and nothing calls `suspend` or `resume` yet
+impl Powered for NrfSerial
+    fn pins(self) -> Int
+        int.shl(1, core.power.HFXO)
+
+    fn wake_us(self) -> Int
+        360
+
+    // The receiver and the transmitter stopped, the hold given back and
+    // the UARTE disabled: the lowest current the driver reaches.
+    @no_alloc
+    fn suspend(self) [hw, mutate]
+        self.stop_both()
+        self.uarte.enable_write(0)
+
+    // The UARTE enabled and the receiver running again, with its hold.
+    @no_alloc
+    fn resume(self) [hw, mutate]
+        self.uarte.enable_write(8)
+        self.rx_arm()
+
+impl NrfSerial
+    // Clears the receiver's events, points EasyDMA at the one-byte buffer
+    // and starts the receiver, which then runs until `stop_both`.  The
+    // receiver's hold on the crystal starts here.  The UARTE is enabled
+    // already; `init` and `resume` end with this call.
+    @no_alloc
+    fn rx_arm(self) [hw]
+        self.uarte.events_endrx_write(0)
+        self.uarte.events_error_write(0)
+        self.uarte.errorsrc_write(15)
+        self.uarte.rxd_ptr_write(addr_of(UARTE_RX_BYTE))
+        self.uarte.rxd_maxcnt_write(1)
+        // Nothing the program wrote to the buffer may land after
+        // EasyDMA starts writing it.
+        hw.compiler_fence()
+        self.uarte.tasks_startrx_write(1)
+        // The receiver runs from here until `stop_both`: its hold.
+        core.power.hold_flag(core.power.HFXO, addr_of(UARTE_RX_HELD))
+
+    // Starts byte `b` and answers 0 when the transmitter is free.  It answers -1, and starts nothing, while a transmit `write_arm`
+    // started is going (its end-of-transmit interrupt is enabled) or the byte this call started before has not left (ENDTX is not
+    // raised): with hardware flow control the UARTE does not send a byte while the peer holds CTS, so that can be for as long as the
+    // peer likes.  The caller keeps the byte and offers it again; this call never waits for the line.
+    @no_alloc
+    fn try_write_byte(self, b: Int) -> Int [hw]
+        if (self.uarte.intenset_read() & ENDTX_BIT) != 0
+            return -1
+        if hw.mem_read8(addr_of(UARTE_TX_BUSY)) != 0
+            if self.uarte.events_endtx_read() == 0
+                return -1
+            self.uarte.events_endtx_write(0)
+            hw.mem_write8(addr_of(UARTE_TX_BUSY), 0)
+            core.power.release(core.power.HFXO)
+        hw.mem_write8(addr_of(UARTE_TX_BYTE), b)
+        self.uarte.txd_ptr_write(addr_of(UARTE_TX_BYTE))
+        self.uarte.txd_maxcnt_write(1)
+        self.uarte.events_endtx_write(0)
+        // EasyDMA reads the buffer when the task starts it, so the
+        // byte's store must not move past the start.
+        hw.compiler_fence()
+        self.uarte.tasks_starttx_write(1)
+        hw.mem_write8(addr_of(UARTE_TX_BUSY), 1)
+        // The byte in the transmitter holds the crystal until a later call finds it gone.
+        core.power.hold(core.power.HFXO)
+        0
+
+    // Starts the transmit of the `n` octets of RAM at `at` by one DMA transfer and answers 0.  It answers -1, and starts nothing, while a
+    // transmit `write_arm` started is going or the transfer (or the byte `try_write_byte` started) before has not raised ENDTX.  The octets
+    // stay where they are until a later call finds the transfer ended; an `n` of 0 starts nothing and answers 0 once the transmitter is free,
+    // which is that question.  The transfer holds the crystal from its start until the call that finds it ended.  TXD.MAXCNT is 16 bits wide on
+    // the nRF52840 (an HCI packet is at most 259 octets), 8 bits on the nRF52832, whose packets are cut by the caller.
+    @no_alloc
+    fn try_write_buf(self, at: Int, n: Int) -> Int [hw]
+        if (self.uarte.intenset_read() & ENDTX_BIT) != 0
+            return -1
+        if hw.mem_read8(addr_of(UARTE_TX_BUSY)) != 0
+            if self.uarte.events_endtx_read() == 0
+                return -1
+            self.uarte.events_endtx_write(0)
+            hw.mem_write8(addr_of(UARTE_TX_BUSY), 0)
+            core.power.release(core.power.HFXO)
+        if n <= 0
+            return 0
+        self.uarte.txd_ptr_write(at)
+        self.uarte.txd_maxcnt_write(n)
+        self.uarte.events_endtx_write(0)
+        // EasyDMA reads the octets when the task starts it, so the program's stores to them must not move past the start.
+        hw.compiler_fence()
+        self.uarte.tasks_starttx_write(1)
+        hw.mem_write8(addr_of(UARTE_TX_BUSY), 1)
+        core.power.hold(core.power.HFXO)
+        0
+
+    // Stops the receiver and the transmitter if the UARTE is enabled (it
+    // is not before the first `init`), and waits for RXTO and TXSTOPPED,
+    // each bounded.  A UARTE whose receiver still runs would start
+    // sending when it is enabled again.
+    @no_alloc
+    // cov: skip — reached only from `suspend`, which nothing calls yet
+    fn stop_both(self) [hw]
+        if self.uarte.enable_read() == 0
+            return
+        let base = self.uarte.base
+        hw.mmio_write(base + EVENTS_RXTO_OFF, 32, 0)
+        hw.mmio_write(base + EVENTS_TXSTOPPED_OFF, 32, 0)
+        hw.mmio_write(base + TASKS_STOPRX_OFF, 32, 1)
+        hw.mmio_write(base + TASKS_STOPTX_OFF, 32, 1)
+        var spins = 0
+        while (hw.mmio_read(base + EVENTS_RXTO_OFF, 32) == 0 or hw.mmio_read(base + EVENTS_TXSTOPPED_OFF, 32) == 0) and spins < STOP_SPINS
+            spins = spins + 1
+        hw.mmio_write(base + EVENTS_RXTO_OFF, 32, 0)
+        hw.mmio_write(base + EVENTS_TXSTOPPED_OFF, 32, 0)
+        // The receiver has stopped: its hold ends.
+        core.power.release_flag(core.power.HFXO, addr_of(UARTE_RX_HELD))
+
+    // Takes the caller's Future, enables the end-of-receive interrupt
+    // at the lowest priority (so the handler runs under the scheduler's
+    // critical sections, never inside them) and answers 0.  A byte that
+    // landed before the arm raises the interrupt at once.  A second arm
+    // while one is outstanding is refused with -1.
+    @no_alloc
+    fn read_arm(self, f: Future) -> Int
+        if rx_armed
+            return -1
+        rx_target = Some(f)
+        rx_armed = true
+        hw.mmio_write(0xE000E400 + self.irq, 8, 0xE0)
+        self.uarte.intenset_write(ENDRX_BIT)
+        hw.mmio_write(0xE000E100, 32, int.shl(1, self.irq))
+        0
+
+    // With interrupts masked, so the handler cannot run between the
+    // test and the release: true when a receive was still armed.  The
+    // mask is put back as it was, so a caller that already masked
+    // interrupts keeps them masked.
+    @no_alloc
+    fn read_disarm(self) -> Bool
+        let mask = hw.irq_disable()
+        let was = rx_armed
+        rx_armed = false
+        rx_target = None
+        self.uarte.intenclr_write(ENDRX_BIT)
+        hw.irq_restore(mask)
+        was
+
+    // The entries of the UARTE's interrupt handler since the start, counted
+    // where it reaches the receive test: one for each byte of a stream
+    // received by `read_arm`.
+    @no_alloc
+    fn read_irqs(self) -> Int
+        rx_irqs
+
+    // Starts sending `data` by DMA, enables the end-of-transmit
+    // interrupt at the lowest priority and answers 0; the interrupt
+    // resolves `f` with 0 once the last byte has gone.  The driver holds
+    // `data` until the next transmit, since EasyDMA reads it from RAM
+    // while this one runs.  An empty buffer resolves `f` at once.  A second
+    // transmit while one is going is refused: its Future is resolved
+    // with -1 and -1 is answered.  The UARTE sends at the rate
+    // `init` set, so the port is initialised first.
+    @no_alloc
+    fn write_arm(self, data: Bytes, f: Future) -> Int
+        if tx_armed
+            core.rt.future_set(f, -1)
+            return -1
+        let n = bytes.len(data)
+        if n == 0
+            core.rt.future_set(f, 0)
+            return 0
+        tx_target = Some(f)
+        tx_armed = true
+        // The transfer holds the crystal until its last chunk has gone.
+        core.power.hold(core.power.HFXO)
+        tx_data = Some(data)
+        tx_next = bytes.data_addr(data)
+        tx_left = n
+        self.start_tx()
+        hw.mmio_write(0xE000E400 + self.irq, 8, 0xE0)
+        self.uarte.intenset_write(ENDTX_BIT)
+        hw.mmio_write(0xE000E100, 32, int.shl(1, self.irq))
+        0
+
+    // The next transfer of the transmit: up to TX_CHUNK bytes from
+    // `tx_next`.
+    @no_alloc
+    fn start_tx(self)
+        var k = tx_left
+        if k > TX_CHUNK
+            k = TX_CHUNK
+        self.uarte.txd_ptr_write(tx_next)
+        self.uarte.txd_maxcnt_write(k)
+        tx_next = tx_next + k
+        tx_left = tx_left - k
+        self.uarte.events_endtx_write(0)
+        // EasyDMA reads the buffer when the task starts it, so the
+        // program's stores to it must not move past the start.
+        hw.compiler_fence()
+        self.uarte.tasks_starttx_write(1)
+
+    // The UARTE's interrupt.  On ENDTX while a transmit is going, the
+    // next transfer starts, or, after the last, the transmit resolves its
+    // Future with 0.  On ENDRX while a receive is armed, the byte
+    // RXD.AMOUNT says landed is taken and the receiver started again,
+    // and the receive resolves its Future with the byte; an ENDRX with no
+    // byte (after a stop) leaves the receive armed.  A byte that lands
+    // while no receive is armed stays in the buffer for `try_read_byte`.
+    // Each entry is counted for `read_irqs`, whether or not a receive is
+    // armed, so a stream that pends the handler twice for a byte shows as
+    // two.  The runtime's handler for the UARTE's line calls this.
+    @no_alloc
+    fn on_interrupt(self)
+        if tx_armed and self.uarte.events_endtx_read() != 0
+            self.uarte.events_endtx_write(0)
+            if tx_left > 0
+                self.start_tx()
+            else
+                self.uarte.intenclr_write(ENDTX_BIT)
+                tx_armed = false
+                core.power.release(core.power.HFXO)
+                let Some(t) = tx_target else return
+                tx_target = None
+                core.rt.future_set(t, 0)
+        rx_irqs = rx_irqs + 1
+        if rx_armed and self.uarte.events_endrx_read() != 0
+            self.uarte.events_endrx_write(0)
+            let n = self.uarte.rxd_amount_read()
+            // ENDRX says EasyDMA has written the buffer, so the byte's
+            // read must not move ahead of the event's.
+            hw.compiler_fence()
+            let b = hw.mem_read8(addr_of(UARTE_RX_BYTE))
+            // The interrupt is switched off before the receiver starts
+            // again.  A byte already waiting in the receive FIFO moves
+            // into the buffer as soon as the receiver starts and raises
+            // ENDRX at once; with the interrupt still enabled that
+            // would pend this handler a second time, with nothing armed,
+            // for every byte of a back-to-back stream.
+            // (A write of 0 to INTENCLR changes nothing, so an ENDRX that
+            // carried no byte leaves the interrupt on.)
+            self.uarte.intenclr_write(if n > 0 then ENDRX_BIT else 0)
+            // The receiver starts again only once the byte has been read.
+            hw.compiler_fence()
+            self.uarte.tasks_startrx_write(1)
+            if n > 0
+                let Some(f) = rx_target else return
+                rx_armed = false
+                rx_target = None
+                core.rt.future_set(f, b)

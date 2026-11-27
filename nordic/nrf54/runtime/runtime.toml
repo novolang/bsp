@@ -1,0 +1,25 @@
+# The family runtime of Nordic's nRF54L application core, the
+# nRF54LM20A's.  The board's manifest names this directory with
+# `[bsp] runtime`.
+#
+# runtime_contract is the version of the family-runtime contract these
+# files were written for (docs/embedded/runtime-contract.md); a
+# toolchain that speaks another version refuses them.  processor is the
+# processor table's name for the core, and must be the board's.
+[runtime]
+runtime_contract = 1
+processor        = "cortex_m33"
+# The application core gates the clock SysTick counts while it sleeps in `wfi`, so the deadline of a park is kept by a compare of the
+# GRTC (docs/embedded/runtime-contract.md, "The idle task's timer").
+idle_timer       = "chip"
+# The runtime defines novo_chip_idle_enter and novo_chip_idle_leave, which
+# a manifest's `[power] release_hfxo_at_idle = true` turns on: the idle
+# task stops the crystal for a window longer than the break-even
+# (docs/embedded/runtime-contract.md, item 6).
+power_idle       = true
+# The runtime writes the regulator in SystemInit: the converter when a
+# manifest's `[power] dcdc = true` says so or, with no key, when the board's
+# `power_dcdc_default` is true (the nRF54LM20 DK).  A build for a board whose
+# runtime lacks the key refuses `dcdc = true` by name (docs/manifest.md, the
+# [power] table).
+power_dcdc       = true

@@ -1,0 +1,266 @@
+// nrf54_rramc — the application core's RRAM as a block device, through
+// the RRAM controller of Nordic's nRF54L chips.
+//
+// The driver is written from the nRF54LM20A Product Specification, the
+// RRAMC chapter.
+//
+// The RRAM.  2036 KB at 0x0 on the nRF54LM20A.  It is written in place:
+// the controller writes both 0 and 1 to any bit, in any natural
+// alignment (byte, half-word, 32-bit, 64-bit), and there is no erase
+// before a write.  A write commits a whole 128-bit data unit and
+// updates its error-correcting code even when one bit changes, so each
+// write counts against the endurance of all 128 bits.  The controller's
+// registers the driver uses:
+//
+//   - READY (+0x400): 1 when the controller is idle;
+//   - CONFIG (+0x500): WEN (bit 0, write enable) and WRITEBUFSIZE (bits
+//     8 to 13, the write buffer in data units, 0 = unbuffered).
+//
+// With WRITEBUFSIZE at 0 every store is committed to the RRAM at once,
+// and a store takes about 30 microseconds: the 128 words of a block
+// took 3.9 milliseconds, and the 672 blocks that the first request of an
+// image upload erased took 2.6 seconds.  The driver therefore turns the
+// buffer on for the stores of one `erase` or `write` (WRITEBUFSIZE_BLOCK
+// data units, a whole block) and commits it before it turns the write
+// enable off: the controller collects stores in rising addresses and
+// commits them together (nRF54LM20A Product Specification, RRAMC,
+// "Buffered RRAM write").  The buffer is volatile, so the commit is a
+// task the driver triggers and waits for (BUFSTATUS.WRITEBUFEMPTY and
+// READY) before it returns; nothing is left in the buffer between calls.
+//
+// The secure window.  The controller is at 0x5004E000 for secure code;
+// the application core of the DK runs in the Secure state and the board
+// builds the driver on that alias.
+//
+// The two rules of the catalogue's flash drivers:
+//
+//   - an erase is whole-block: `erase` takes the first address of a
+//     block and writes 0xFF into its 512 bytes.  The RRAM needs no
+//     erase before a write, but a block device's erased block reads
+//     0xFF, so the driver gives it that;
+//   - a write is checked: the words of a write are read back, a word
+//     that differs failing the write with FLASH_FAILED.  A write that
+//     turns a 0 bit into a 1 is not refused (the RRAM allows it), so
+//     FLASH_SETS_BITS never answers.
+//
+// The reserved region.  The board's manifest names the bytes a block
+// device may touch, `block_region` under `[bsp]`, a run of whole blocks
+// its memory map keeps out of the program's RRAM, and the board builds
+// the driver on it.  `erase` and `write` refuse an address outside it
+// with FLASH_OUTSIDE_REGION.
+//
+// `Nrf54Rramc` holds the controller and the region and implements
+// embedded-hal-nv's `BlockDevice`: a block moves through a
+// `Vec[u8; 512]` the caller owns, so no method allocates.  It keeps no
+// state, so its methods carry `[hw]` only.
+
+use embedded_hal
+
+pub peripheral type Nrf54RramcRegs
+    register TASKS_COMMITWRITEBUF at 0x008 : u32
+    register READY at 0x400 : u32
+    register BUFSTATUS_WRITEBUFEMPTY at 0x418 : u32
+    register CONFIG at 0x500 : u32
+
+// What `erase` and `write` answer, by name.  Every flash driver of the
+// catalogue answers with these names and values.
+pub const FLASH_OK = 0
+// An address, or a byte of the write, outside the reserved region.
+pub const FLASH_OUTSIDE_REGION = 1
+// An erase not at a block's first address, or a write whose address or
+// length is not a whole number of words.
+pub const FLASH_MISALIGNED = 2
+// A write that would turn a bit the flash holds at 0 back into 1.  The
+// RRAM allows it, so this driver never answers it.
+pub const FLASH_SETS_BITS = 3
+// The bytes do not read back as written.
+pub const FLASH_FAILED = 5
+
+// The size of the RRAM the part carries, in KB, from FICR INFO.RRAM
+// (FICR + 0x32C), read through the global address 0x00FFC32C.
+let FICR_INFO_RRAM = 0x00FFC32C
+
+// CONFIG: write enabled with the write buffer at the size of a block, 32 data
+// units of 16 bytes (WRITEBUFSIZE is bits 8 to 13), and write disabled.
+let WRITEBUFSIZE_BLOCK = 32
+let RRAM_WRITE_ENABLED = 1 | (WRITEBUFSIZE_BLOCK << 8)
+let RRAM_READ_ONLY = 0
+
+// The bytes of a block, and of a word, the unit a write stores.
+let BLOCK_BYTES = 512
+let WORD_BYTES = 4
+
+// The block device on the RRAM region from `base`, `size` bytes long.
+pub @value
+struct Nrf54Rramc
+    rramc: Nrf54RramcRegs
+    base: Int
+    size: Int
+
+impl BlockDevice for Nrf54Rramc
+    // 512 when the region holds a block, 0 when it holds none.
+    @no_alloc
+    fn block_size(self) -> Int [hw]
+        if self.block_count() > 0 then BLOCK_BYTES else 0
+
+    // One block per 512 bytes of the region; none when the region does
+    // not start on a block or reaches past the RRAM.
+    @no_alloc
+    fn block_count(self) -> Int [hw]
+        let rram = hw.mmio_read(FICR_INFO_RRAM, 32) * 1024
+        if self.base % BLOCK_BYTES != 0 or self.base + self.size > rram
+            return 0
+        self.size / BLOCK_BYTES
+
+    // Replaces `dst`'s bytes with block `block`'s 512; false, with `dst`
+    // empty, for a block the device does not have.
+    @no_alloc
+    fn read_block(self, block: Int, var dst: Vec[u8; 512]) -> Bool [hw]
+        dst.clear()
+        let at = self.addr_of(block)
+        if at < 0
+            return false
+        for i in 0..BLOCK_BYTES
+            let _ = dst.push(hw.mem_read8(at + i) as u8)
+        true
+
+    // Stores `src`'s bytes into block `block`; a byte past `src`'s
+    // length reads 0xFF, as an erased byte does.  False for a block the
+    // device does not have, and for a block that does not read back as
+    // written.
+    @no_alloc
+    fn write_block(self, block: Int, var src: Vec[u8; 512]) -> Bool [hw]
+        let at = self.addr_of(block)
+        if at < 0
+            return false
+        self.program(at, var src, BLOCK_BYTES / WORD_BYTES) == FLASH_OK
+
+    // Stores 0xFF into block `block`'s 512 bytes; false for a block the
+    // device does not have.
+    @no_alloc
+    fn erase_block(self, block: Int) -> Bool [hw]
+        let at = self.addr_of(block)
+        if at < 0
+            return false
+        self.erase(at) == FLASH_OK
+
+impl Nrf54Rramc
+    // The same controller on another region of the RRAM, `base` and `size`
+    // bytes, which the driver keeps to as it keeps to the reserved one.  A
+    // bootloader rebuilds the board's driver on a slot this way
+    // (hal.boot).
+    @no_alloc
+    fn at_region(self, base: Int, size: Int) -> Nrf54Rramc
+        Nrf54Rramc { rramc: self.rramc, base: base, size: size }
+
+    // The bytes an erase covers: a block, 512.
+    @no_alloc
+    fn erase_size(self) -> Int
+        BLOCK_BYTES
+
+    // The bytes a write stores at a time: a 32-bit word.
+    @no_alloc
+    fn write_size(self) -> Int
+        WORD_BYTES
+
+    // Stores 0xFF into the block whose first address is `addr`.
+    // FLASH_OUTSIDE_REGION for a block outside the reserved region,
+    // FLASH_MISALIGNED for an address that is not a block's first,
+    // FLASH_FAILED when a word does not read back.
+    @no_alloc
+    fn erase(self, addr: Int) -> Int [hw]
+        if not self.holds(addr, BLOCK_BYTES)
+            return FLASH_OUTSIDE_REGION
+        if (addr - self.base) % BLOCK_BYTES != 0
+            return FLASH_MISALIGNED
+        self.set_mode(RRAM_WRITE_ENABLED)
+        for w in 0..BLOCK_BYTES / WORD_BYTES
+            hw.mmio_write(addr + 4 * w, 32, 0xFFFFFFFF)
+        self.commit()
+        self.set_mode(RRAM_READ_ONLY)
+        for w in 0..BLOCK_BYTES / WORD_BYTES
+            if hw.mmio_read(addr + 4 * w, 32) != 0xFFFFFFFF
+                // cov: skip — runs only when the RRAM fails to take a word, which a healthy chip's RRAM never does
+                return FLASH_FAILED
+        FLASH_OK
+
+    // Stores `src`'s bytes from `addr`, a word at a time.
+    // FLASH_OUTSIDE_REGION when a byte would land outside the reserved
+    // region, FLASH_MISALIGNED when `addr` or the length is not a whole
+    // number of words, FLASH_FAILED when a word does not read back.
+    @no_alloc
+    fn write(self, addr: Int, var src: Vec[u8; 512]) -> Int [hw]
+        let n = src.len()
+        if not self.holds(addr, n)
+            return FLASH_OUTSIDE_REGION
+        if addr % WORD_BYTES != 0 or n % WORD_BYTES != 0
+            return FLASH_MISALIGNED
+        self.program(addr, var src, n / WORD_BYTES)
+
+    // Stores `words` words from `addr`, word w being `src`'s bytes 4w
+    // to 4w + 3 and 0xFF past its length; the address is inside the
+    // region and word-aligned.  The stores go out in rising addresses and
+    // read nothing in between: a read of a data unit that the write buffer
+    // holds commits the buffer, and a loop that compared each word with the
+    // RRAM before it stored it committed after every store and took 15
+    // milliseconds for a block.  The commit changes only the bits whose
+    // values differ, so a word that already holds the value is not written
+    // over, and spends no write of its data unit.
+    @no_alloc
+    fn program(self, addr: Int, var src: Vec[u8; 512], words: Int) -> Int [hw]
+        self.set_mode(RRAM_WRITE_ENABLED)
+        for w in 0..words
+            hw.mmio_write(addr + 4 * w, 32, word_of(var src, w))
+        self.commit()
+        self.set_mode(RRAM_READ_ONLY)
+        for w in 0..words
+            if hw.mmio_read(addr + 4 * w, 32) != word_of(var src, w)
+                // cov: skip — runs only when the RRAM fails to take a word, which a healthy chip's RRAM never does
+                return FLASH_FAILED
+        FLASH_OK
+
+    // Whether the `n` bytes from `addr` are inside the reserved region,
+    // and the region is one the RRAM holds.
+    @no_alloc
+    fn holds(self, addr: Int, n: Int) -> Bool [hw]
+        self.block_count() > 0 and addr >= self.base and addr + n <= self.base + self.size
+
+    // The address of block `block`, or -1 for a block the device does
+    // not have.
+    @no_alloc
+    fn addr_of(self, block: Int) -> Int [hw]
+        if block < 0 or block >= self.block_count()
+            return -1
+        self.base + block * BLOCK_BYTES
+
+    // Commits what the write buffer holds and waits until the RRAM has it.
+    @no_alloc
+    fn commit(self) [hw]
+        hw.dmb()
+        self.rramc.tasks_commitwritebuf_write(1)
+        while (self.rramc.bufstatus_writebufempty_read() & 1) == 0
+            pass
+        self.wait_ready()
+
+    @no_alloc
+    fn wait_ready(self) [hw]
+        while (self.rramc.ready_read() & 1) == 0
+            pass
+
+    // CONFIG changes only with the controller idle.
+    @no_alloc
+    fn set_mode(self, mode: Int) [hw]
+        self.wait_ready()
+        self.rramc.config_write(mode)
+        self.wait_ready()
+
+// Word `w` of `src`, its bytes in little-endian order, a byte past
+// `src`'s length reading 0xFF.
+@no_alloc
+fn word_of(var src: Vec[u8; 512], w: Int) -> Int
+    var word = 0
+    for b in 0..4
+        let i = 4 * w + b
+        let byte = if i < src.len() then src[i] as Int else 0xFF
+        word = word | (byte << (8 * b))
+    word

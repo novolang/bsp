@@ -1,0 +1,296 @@
+// nrf51/runtime/startup.nv — the nRF51's (Cortex-M0) runtime in Novo:
+// the boot, SystemInit, the hooks and the scheduler's tick.
+//
+// The vector table and the Reset_Handler come from this file; the
+// Reset_Handler copies .data, zeroes .bss, calls SystemInit (the
+// `@system_init` function below) and then main.  The compiler also
+// emits Default_Handler, which waits with `wfe`, and a weak alias of it
+// for every handler the table names, so a line nothing handles runs
+// Default_Handler and a strong handler (an `@isr`, the arch port's SVC
+// and PendSV) takes its slot.
+//
+// The Cortex-M0 has no VTOR: the core reads its vector table at address
+// 0, and nothing can move it.  The nRF51 runs from its internal flash at
+// 0x00000000, so the table sits there, and nothing in this runtime
+// writes the System Control Block's vector table offset.  ARMv6-M has
+// no MemManage, BusFault, UsageFault or DebugMonitor slot, so the table
+// lists none.  The chip's interrupt lines are the board declaration's
+// `irq` lines, which Nordic's SVD file gives.
+//
+// The hooks are one impl of ChipRuntime: the console, over the UART
+// driver nrf_uart in orbit/bsp/nordic/blocks/ (the chip has no UARTE),
+// the clock sources and the scheduler's tick.  A board reaches the
+// driver through the directories its manifest names under `[bsp]
+// blocks`.  The board gives the runtime its UART, with its pins and flow
+// control, which `--hci-uart=physical` drives, as the field of
+// `Nrf51Runtime`, which its src/bsp.nv builds in a `@chip_runtime`
+// function; the value is a constant, so each hook is, once inlined, the
+// driver's register accesses on the board's instance.  The board's GPIO
+// and microsecond clock are not the runtime's: the board names them for
+// `hal.gpio` and `hal.timer` with `@hal` functions (nrf_gpio, the
+// nRF52's and nRF53's driver, whose registers the nRF51 shares, and
+// nrf_timer_clock, since the core has no cycle counter).  The chip has
+// no ADC driver here, so `hal.adc` answers as absent hardware.  The
+// family has no C.
+
+use nrf_uart
+
+@reset
+fn reset_handler()
+    pass
+
+vector_table cortex_m at 0x00000000
+    initial_stack_pointer _estack
+    reset                 Reset_Handler
+    nmi                   NMI_Handler
+    hard_fault            HardFault_Handler
+    svc                   SVC_Handler
+    pendsv                PendSV_Handler
+    systick               SysTick_Handler
+    irqs from bsp.nrf51822
+
+// ── SystemInit ───────────────────────────────────────────────────────
+//
+// The nRF51's core runs at 16 MHz from reset, from the internal RC
+// oscillator, and no clock setting changes that.  SystemInit does three
+// things:
+//
+//   0. first, it reads why the chip reset from POWER's RESETREAS (nRF51
+//      Series Reference Manual v3.0, chapter POWER): bit 0 RESETPIN,
+//      bit 1 DOG (the watchdog), bit 2 SREQ (a soft reset, which a
+//      debugger's reset is too), bit 3 LOCKUP and the wake-up sources
+//      from bit 16; none set is a power-on or brown-out reset.  The bits
+//      stay set until written with 1, so it clears every bit it read,
+//      and the next reset reads only its own cause.  RESETPIN is read
+//      first, as on the nRF52, whose erratum 136 sets other bits beside
+//      it after a pin reset;
+//   1. the errata workarounds of Nordic's own SystemInit (nrfx,
+//      mdk/system_nrf51.c), each applied on the revisions nrfx's
+//      nrf51_erratas.h names for the nRF51822 and on no other:
+//        - anomaly 26, "System: Manual setup is required to enable use
+//          of peripherals", on revision codes 0, 1 and 3;
+//        - anomaly 59, "MPU: Reset value of the DISABLEINDEBUG register
+//          is incorrect", on revision codes 2 and 4, among them the
+//          PCA10001's (code 4; HWID 0x003C, build code G0, IC revision
+//          2): MPU.DISABLEINDEBUG is set to Disabled, its documented
+//          reset value;
+//        - anomaly 76, "System: Excessive current in sleep mode with
+//          retention", on revision codes 0xA and 0xD.
+//      The revision is read where nrfx reads it, from the identification
+//      registers at 0xF0000FE0 and 0xF0000FE8 (the revision code is bits
+//      7:4 of the second).  Under QEMU both read 0, which no revision
+//      matches, so nothing is applied there.
+//   2. it starts the 16 MHz crystal oscillator (HFXO) and waits until
+//      the CLOCK reports it running.  The core and every peripheral then
+//      run from the crystal rather than the RC oscillator, so the UART's
+//      baud rate and the TIMERs the HAL's clock and the scheduler's tick
+//      count on have the crystal's accuracy.  Both boards of the family
+//      carry a 16 MHz crystal, the frequency UICR.XTALFREQ selects out
+//      of the factory.  QEMU's machine answers every read of the CLOCK
+//      with 1, so the wait ends at once there.
+//
+// It writes neither the UICR nor the NVMC: both hold settings that
+// survive a reset, and nothing here needs one.  It computes nothing
+// that could overflow, so it needs no `@wrapping`.
+
+// The part and its revision, as nrfx reads them: nrfx applies an
+// nRF51822 workaround only when the low byte of the first word is 1, and
+// tells the revisions apart by bits 7:4 of the second.  The chip on the
+// bench reads 0x01 and 0x4C.
+let NRF51_ID_PART = 0xF0000FE0
+let NRF51_ID_REVISION = 0xF0000FE8
+
+let CLOCK_TASKS_HFCLKSTART = 0x40000000
+let CLOCK_EVENTS_HFCLKSTARTED = 0x40000100
+let MPU_DISABLEINDEBUG = 0x40000608
+
+// POWER's RESETREAS, and the reason SystemInit read from it: 0 other, 1
+// power-on, 2 the reset pin, 3 the watchdog, 4 software.
+let POWER_RESETREAS = 0x40000400
+var nrf51_reset_reason = 0
+
+@system_init
+fn system_init() [hw, mutate]
+    let reas = hw.mmio_read(POWER_RESETREAS, 32)
+    hw.mmio_write(POWER_RESETREAS, 32, reas)
+    nrf51_reset_reason = if (reas & 1) != 0 then 2 else if (reas & 2) != 0 then 3 else if (reas & 4) != 0 then 4 else if reas == 0 then 1 else 0
+
+    let part = hw.mmio_read(NRF51_ID_PART, 32) & 0xFF
+    let rev = (hw.mmio_read(NRF51_ID_REVISION, 32) & 0xF0) >> 4
+
+    // cov: skip — runs only on an nRF51822; QEMU's micro:bit reads the part as 0
+    if part == 0x01
+        // Anomaly 26, revision codes 0, 1 and 3: two writes to internal
+        // registers, as nrfx writes them.
+        // cov: skip — runs only on revision codes 0, 1 and 3 of the nRF51822; the PCA10001's is 4
+        if rev == 0x0 or rev == 0x1 or rev == 0x3
+            hw.mmio_write(0x40000504, 32, 0xC007FFDF)
+            hw.mmio_write(0x40006C18, 32, 0x00008000)
+        // Anomaly 59, revision codes 2 and 4: DISABLEINDEBUG to Disabled
+        // (1), so the debugger is not locked out of protected regions.
+        if rev == 0x2 or rev == 0x4
+            hw.mmio_write(MPU_DISABLEINDEBUG, 32, 1)
+        // Anomaly 76, revision codes 0xA and 0xD: nrfx's sequence on two
+        // internal registers.
+        // cov: skip — runs only on revision codes 0xA and 0xD of the nRF51822; the PCA10001's is 4
+        if rev == 0xA or rev == 0xD
+            if hw.mmio_read(0x4006EC00, 32) != 1
+                hw.mmio_write(0x4006EC00, 32, 0x9375)
+                while hw.mmio_read(0x4006EC00, 32) != 1
+                    pass
+            hw.mmio_write(0x4006EC14, 32, 0xC0)
+
+    // The crystal oscillator: start it and wait for HFCLKSTARTED.
+    hw.mmio_write(CLOCK_EVENTS_HFCLKSTARTED, 32, 0)
+    hw.mmio_write(CLOCK_TASKS_HFCLKSTART, 32, 1)
+    // cov: skip — the wait runs only while the crystal starts; QEMU's CLOCK reports it started at once
+    while hw.mmio_read(CLOCK_EVENTS_HFCLKSTARTED, 32) == 0
+        pass
+
+// ── The runtime ──────────────────────────────────────────────────────
+
+// What the board gives the runtime: the UART `--hci-uart=physical`
+// drives.
+pub @value
+struct Nrf51Runtime
+    serial: NrfUartSerial
+
+// The TIMER the scheduler ticks on, TIMER1, and its interrupt line; the
+// CLOCK block.  Each is at the same place on every nRF51.
+let TICK_TIMER = 0x40009000
+let TICK_IRQ = 9
+let CLOCK = 0x40000000
+
+// TIMER1's registers the tick uses, and its compare event's bits.
+let TIMER_TASKS_START = 0x000
+let TIMER_TASKS_STOP = 0x004
+let TIMER_TASKS_CLEAR = 0x00C
+let TIMER_EVENTS_COMPARE0 = 0x140
+let TIMER_SHORTS = 0x200
+let TIMER_INTENSET = 0x304
+let TIMER_INTENCLR = 0x308
+let TIMER_MODE = 0x504
+let TIMER_BITMODE = 0x508
+let TIMER_PRESCALER = 0x510
+let TIMER_CC0 = 0x540
+let TIMER_SHORTS_COMPARE0_CLEAR = 1
+let TIMER_INT_COMPARE0 = 0x10000
+
+// The NVIC's set-enable, clear-enable and clear-pending registers, and
+// its priority registers.
+let NVIC_ISER = 0xE000E100
+let NVIC_ICER = 0xE000E180
+let NVIC_ICPR = 0xE000E280
+let NVIC_IPR = 0xE000E400
+
+impl ChipRuntime for Nrf51Runtime
+    // ── The physical serial port: UART0 ──────────────────────────────
+    //
+    // `--hci-uart=physical` passes the UART hooks the console that
+    // drives these; the log stays on its transport.
+    fn serial_init(self, baud: Int) [hw, mutate]
+        self.serial.init(baud)
+
+    fn serial_write_byte(self, b: Int) [hw, mutate]
+        self.serial.write_byte(b)
+
+    fn serial_read_byte(self) -> Int [hw, mutate]
+        self.serial.read_byte()
+
+    fn serial_try_read_byte(self) -> Int [hw, mutate]
+        match self.serial.try_read_byte()
+            Some(b) => b
+            None => -1
+
+    fn serial_rx_arm(self, f: Future) -> Int [hw, mutate]
+        self.serial.read_arm(f)
+
+    fn serial_rx_disarm(self) -> Bool [hw, mutate]
+        self.serial.read_disarm()
+
+    fn serial_rx_irq_count(self) -> Int [hw, mutate]
+        self.serial.read_irqs()
+
+    // UART0's interrupt completes a receive `serial_rx_arm` armed.  The
+    // nRF51 has one UART, so the line is the family's, not the board's.
+    // The build emits this handler only when it drives the UART.
+    @isr(UART0)
+    fn serial_interrupt(self) [hw, mutate]
+        self.serial.on_interrupt()
+
+    // ── The clock sources ────────────────────────────────────────────
+    //
+    // SystemInit has started the 16 MHz crystal, so the high-frequency
+    // start is the trait's, which does nothing, and HFCLKSTAT reports the
+    // crystal (SRC, bit 0) running (STATE, bit 16).
+    fn clock_hf_started(self) -> Int [hw, mutate]
+        if (hw.mmio_read(CLOCK + 0x40C, 32) & 0x10001) == 0x10001 then 1 else 0
+
+    // The low-frequency start selects the internal RC oscillator, LFRC
+    // (LFCLKSRC 0): the PCA10001 has a 32.768 kHz crystal, which would
+    // need its pins handed to it, and the micro:bit has none.
+    fn clock_lf_start(self) [hw, mutate]
+        hw.mmio_write(CLOCK + 0x104, 32, 0)    // EVENTS_LFCLKSTARTED
+        hw.mmio_write(CLOCK + 0x518, 32, 0)    // LFCLKSRC
+        hw.mmio_write(CLOCK + 0x008, 32, 1)    // TASKS_LFCLKSTART
+
+    fn clock_lf_started(self) -> Int [hw, mutate]
+        if hw.mmio_read(CLOCK + 0x104, 32) != 0 then 1 else 0
+
+    // ── Why the chip reset ───────────────────────────────────────────
+    fn reset_reason(self) -> Int [hw, mutate]
+        nrf51_reset_reason
+
+    // ── The scheduler's tick: TIMER1 ─────────────────────────────────
+    //
+    // The nRF51's Cortex-M0 has no SysTick (its SYST_* registers read as
+    // zero and ignore writes, measured on an nRF51822 of revision 2), so
+    // the scheduler ticks on TIMER1, in timer mode at the core's 16 MHz
+    // (PRESCALER 0), 16 bits wide, cleared by its own compare: CC[0]
+    // holds the fire's length in core cycles, and the COMPARE0_CLEAR
+    // shortcut restarts the count on each match, so the interrupt comes
+    // once a fire with no drift.  Its line's priority is 0x00, the one
+    // SysTick has on the other cores.  The arch port calls
+    // `chip_tick_start` once the first task's stack is in place.
+    //
+    // TIMER1 is the scheduler's on this family, so a program must not
+    // drive it.  The TIMER errata that concern the chip's second
+    // revision do not reach it: 62 is the SHUTDOWN task through the PPI,
+    // used by neither.
+    fn chip_tick_start(self, cycles: Int) [hw, mutate]
+        let t = TICK_TIMER
+        hw.mmio_write(t + TIMER_TASKS_STOP, 32, 1)
+        hw.mmio_write(t + TIMER_MODE, 32, 0)
+        hw.mmio_write(t + TIMER_BITMODE, 32, 0)       // 16 bits
+        hw.mmio_write(t + TIMER_PRESCALER, 32, 0)     // 16 MHz, the core's clock
+        hw.mmio_write(t + TIMER_CC0, 32, cycles)
+        hw.mmio_write(t + TIMER_SHORTS, 32, TIMER_SHORTS_COMPARE0_CLEAR)
+        hw.mmio_write(t + TIMER_EVENTS_COMPARE0, 32, 0)
+        hw.mmio_write(t + TIMER_INTENSET, 32, TIMER_INT_COMPARE0)
+        // ARMv6-M reaches the priority registers a word at a time.
+        let ipr = NVIC_IPR + (TICK_IRQ / 4) * 4
+        let shift = (TICK_IRQ & 3) * 8
+        hw.mmio_write(ipr, 32, hw.mmio_read(ipr, 32) & (~int.shl(0xFF, shift)))
+        hw.mmio_write(NVIC_ICPR, 32, int.shl(1, TICK_IRQ))
+        hw.mmio_write(NVIC_ISER, 32, int.shl(1, TICK_IRQ))
+        hw.mmio_write(t + TIMER_TASKS_CLEAR, 32, 1)
+        hw.mmio_write(t + TIMER_TASKS_START, 32, 1)
+
+    fn chip_tick_stop(self) [hw, mutate]
+        let t = TICK_TIMER
+        hw.mmio_write(t + TIMER_TASKS_STOP, 32, 1)
+        hw.mmio_write(t + TIMER_INTENCLR, 32, TIMER_INT_COMPARE0)
+        hw.mmio_write(NVIC_ICER, 32, int.shl(1, TICK_IRQ))
+        hw.mmio_write(t + TIMER_EVENTS_COMPARE0, 32, 0)
+        hw.mmio_write(NVIC_ICPR, 32, int.shl(1, TICK_IRQ))
+
+    // One fire of the tick.  The event is cleared and read back before
+    // the handler returns: the write reaches the peripheral over the bus
+    // after the core has moved on, and an event still set when the
+    // handler returns would raise the line again.  Then one scheduler
+    // unit, and a pended switch.
+    @isr(TIMER1)
+    fn chip_tick_interrupt(self) [hw, mutate]
+        hw.mmio_write(TICK_TIMER + TIMER_EVENTS_COMPARE0, 32, 0)
+        let _ = hw.mmio_read(TICK_TIMER + TIMER_EVENTS_COMPARE0, 32)
+        core.rt.chip_tick()

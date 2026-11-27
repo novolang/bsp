@@ -1,0 +1,119 @@
+// dwt_clock — delays and a tick count on the core's cycle counter, for
+// any Cortex-M core with a DWT cycle counter: the nRF52's Cortex-M4 and
+// the RA8M1's Cortex-M85 use it.
+//
+// The cycle counter (DWT CYCCNT, in Armv7-M and Armv8-M mainline) counts
+// the core's clock cycles while DEMCR.TRCENA is set.  A vendor's SVD
+// file describes the chip's peripherals and not the core's, so the two
+// registers are declared here, at the addresses every such core has
+// them.
+//
+// The chip's start-up code can clear TRCENA, and a debugger that
+// attaches while a delay runs clears it too, which stops the counter
+// under the wait.  So the wait sets it before every reading; setting a
+// set bit costs one write.  The difference of two 32-bit readings,
+// masked to 32 bits, is right across a wrap, and one wait is at most
+// 2^31 cycles (33 s at 64 MHz, 4.4 s at 480 MHz), so `delay_ms` waits a
+// millisecond at a time.
+//
+// The tick counts are the cycles the counter has run since start-up,
+// divided by the core clock, whether or not a delay was running.  The
+// counter is 32 bits and the clock widens it to a running total by
+// adding the masked difference of each reading to the last, so a wrap is
+// counted when the next reading falls less than one wrap period (9 s at
+// 480 MHz, 67 s at 64 MHz) after the previous one.  A program that asks
+// for the time less often than that, and waits in no delay between two
+// asks, loses whole wrap periods; every delay reads the counter at least
+// once a millisecond, so a program that delays regularly is not affected.
+
+use core.rt
+
+peripheral DWT at 0xE0001000
+    register CTRL   at 0x000 : u32
+        field cyccntena : 1 @ 0
+    register CYCCNT at 0x004 : u32
+        field count : 32 @ 0
+peripheral COREDEBUG at 0xE000EDF0
+    register DEMCR  at 0x00C : u32
+        field trcena : 1 @ 24
+
+// The cycles counted so far, and the counter's reading at the last count.
+var total_cycles = 0
+var last_cyc = 0
+
+// The cycle counter, switched on.
+@no_alloc
+fn cycles() -> Int
+    coredebug_demcr_write(coredebug_demcr_read() | int.shl(1, 24))
+    dwt_ctrl_write(dwt_ctrl_read() | 1)
+    dwt_cyccnt_read()
+
+// Adds the cycles since the last reading to the running total.
+@no_alloc
+fn count_cycles() [hw, mutate]
+    let now = cycles()
+    total_cycles = total_cycles + ((now - last_cyc) & 0xFFFFFFFF)
+    last_cyc = now
+
+@no_alloc
+fn wait_cycles(n: Int)
+    let start = cycles()
+    while ((cycles() - start) & 0xFFFFFFFF) < n
+        pass
+
+// The core's clock, as the board gives it: `cycles_per_us` is the core
+// clock in MHz, 64 on an nRF52 and 480 on an RA8M1.
+pub @value
+struct DwtClock
+    cycles_per_us: Int
+
+// The clock's operations are the clock's own methods, not an
+// implementation of embedded-hal-nv's `Timer`: they keep the time spent
+// in module state, which is `[mutate]`, and a call through a trait-typed
+// parameter (`clock: Timer`) is charged the effects of every
+// implementation in the program.  An implementation here would charge
+// `[mutate]` to every program on the board that takes a `Timer`.  The
+// board's handle, `BoardTimer`, reaches these through the hooks.
+impl DwtClock
+    @no_alloc
+    fn delay_ms(self, ms: Int) [hw, mutate]
+        for _i in 0..ms
+            wait_cycles(self.cycles_per_us * 1000)
+            count_cycles()
+
+    @no_alloc
+    fn delay_us(self, us: Int) [hw, mutate]
+        if us > 0
+            let whole_ms = us / 1000
+            for _i in 0..whole_ms
+                wait_cycles(self.cycles_per_us * 1000)
+                count_cycles()
+            wait_cycles(self.cycles_per_us * (us - whole_ms * 1000))
+            count_cycles()
+
+    @no_alloc
+    fn ticks_ms(self) -> Int [hw, mutate]
+        count_cycles()
+        total_cycles / (self.cycles_per_us * 1000)
+
+    @no_alloc
+    fn ticks_us(self) -> Int [hw, mutate]
+        count_cycles()
+        total_cycles / self.cycles_per_us
+
+    // A deadline the clock spins out: the arm waits the interval and
+    // resolves the caller's Future with 0 before it returns, so the core
+    // does not sleep and `deadline_irqs` is 0, the true answer.
+    @no_alloc
+    fn after_us_arm(self, us: Int, f: Future) -> Int [hw, mutate]
+        self.delay_us(us)
+        core.rt.future_set(f, 0)
+        0
+
+    @no_alloc
+    fn deadline_disarm(self) -> Bool
+        false
+
+    @no_alloc
+    fn deadline_irqs(self) -> Int
+        0

@@ -1,0 +1,198 @@
+// nrf_uptime_clock — the microseconds since start-up on a TIMER of
+// Nordic's nRF52, for delays and tick counts.
+//
+// The microseconds since start-up at any rate of reading: the count of
+// the timer's wraps is kept by the timer's interrupt, not by the
+// readers.  Every TIMER of the nRF52 counts in 32 bits; the board names
+// the instance, its interrupt line and the width it counts in, 32 or
+// 16: `NrfUptimeClock { timer: Nrf52Timer.of(TIMER1), irq: 9, bits: 32
+// }`.  The timer runs in timer mode from the 16 MHz clock divided by
+// 2^4, so it counts microseconds, and a 32-bit count wraps every 71.6
+// minutes.  The count is read by triggering a capture into a compare
+// register and reading that register back; the CAPTURE task has taken
+// effect by the time the next access to the peripheral completes.
+//
+// The interrupt counts half periods, not wraps.  CC[0] holds half the
+// count's range and CC[1] holds 0, so COMPARE[0] fires as the count's
+// top bit goes to 1 and COMPARE[1] as the count wraps to 0; the
+// handler adds one to the number of halves at each.  A reading takes
+// the number of halves first and the count after it: an even number
+// says the count's top bit should be 0, an odd number says 1, and a
+// count whose top bit disagrees has passed a boundary whose interrupt
+// has not yet run.  Exclusive-or of the top bit with the number's
+// parity then gives the right time in both cases, so a reading needs
+// no critical section and the handler may run late by up to half a
+// period, 35 minutes.  Embassy's nRF time driver reads its RTC the same
+// way, with the number of halves read before the counter.
+//
+// The number of halves is kept in CC[2], which no compare uses: a
+// register of the instance rather than a variable of the module, so two
+// instances keep two counts, and every read of it is a volatile access
+// the compiler cannot move or merge.  Only the handler writes it.  The
+// count is captured into CC[3].  Each event the handler takes is
+// cleared and read back before the handler returns: on the Cortex-M4 a
+// write to a peripheral can still be in flight when the handler
+// exits, and an event still set when the handler exits raises the
+// interrupt again (nRF52840 Product Specification v1.7, Peripheral
+// interface).  The line runs at the lowest priority, since the handler
+// shares nothing with the runtime and has half a period to run.
+//
+// The counter starts on the first reading.  The nRF52 family runtime's
+// SystemInit reads the board's clock once, so the count starts at reset
+// and before any task can race a second start.  SystemInit runs before
+// the runtime exists and may not reach an overflow check, so the start
+// and the reading are `@wrapping`; no value they compute comes near
+// 2^63.
+//
+// A TIMER keeps the 16 MHz clock source running while it counts, which
+// a program that sleeps for its battery's sake would rather avoid; RTC1
+// from the 32.768 kHz crystal is the source for that, at 30.5 µs a
+// tick, once the crystal has started.  The TIMER is the board's clock
+// because the delays and the tick counts are in microseconds, and the
+// drivers' short waits (10 µs, 100 µs) are shorter than a few RTC
+// ticks.  The timer keeps counting while a debugger halts the core.
+//
+// The 16 MHz clock is the chip's internal oscillator until a program
+// starts the crystal (HFXO), and the oscillator is not a time base: on
+// the nRF52840-DK, with the crystal off, a second of this clock is 0.992
+// s by the host's clock, so a sleep that RTC2 ends on the 32.768 kHz
+// crystal reads 0.8 per cent long here (a sleep of 1.2 s reads 1,209,000
+// to 1,211,000 µs). A figure that must be right in time is read from an
+// RTC on the crystal.
+//
+// Errata: nRF52832 and nRF52840 anomaly 78 (current after the STOP
+// task) concerns a timer that is stopped; this one never is.
+
+use core.rt
+
+// An nRF52 TIMER, as Nordic's nRF52832 and nRF52840 SVD files declare
+// every instance: six compare registers.  TIMER0 to TIMER2 have four
+// (the TIMER chapter of either product specification), so the clock
+// uses CC[0] to CC[3] and no other.
+pub peripheral type Nrf52Timer
+    register TASKS_START at 0x0 : u32
+    register TASKS_CLEAR at 0xC : u32
+    register TASKS_CAPTURE[6] at 0x40 stride 4 : u32
+    register EVENTS_COMPARE[6] at 0x140 stride 4 : u32
+    register INTENSET at 0x304 : u32
+    register MODE at 0x504 : u32
+    register BITMODE at 0x508 : u32
+    register PRESCALER at 0x510 : u32
+    register CC[6] at 0x540 stride 4 : u32
+
+// The compare registers of `NrfUptimeClock`: the half, the wrap, the
+// number of halves, the capture.  INTENSET's COMPARE0 and COMPARE1 bits
+// are 16 and 17.
+let UP_HALF_CC = 0
+let UP_WRAP_CC = 1
+let UP_HALVES_CC = 2
+let UP_CAPTURE_CC = 3
+let UP_INTEN = 0x30000
+
+// BITMODE for the clock's width: 0 for 16 bits, 3 for 32.  A 16-bit
+// count wraps every 65.536 ms, which lets a test see the interrupt
+// count halves; a board's clock counts in 32.
+let TIMER_BITMODE_16 = 0
+let TIMER_BITMODE_32 = 3
+
+// PRESCALER 4 divides the 16 MHz clock to 1 MHz.
+let TIMER_PRESCALER_1MHZ = 4
+
+pub @value
+struct NrfUptimeClock
+    timer: Nrf52Timer
+    irq: Int
+    bits: Int
+
+impl NrfUptimeClock
+    // Half the count's range.
+    @no_alloc
+    @wrapping
+    fn half(self) -> Int
+        int.shl(1, self.bits - 1)
+
+    // The timer at 1 MHz with the two compares and their interrupts, the
+    // line at the lowest priority, its pending bit cleared, and enabled,
+    // then the counter cleared and started.
+    @no_alloc
+    @wrapping
+    fn start(self) [hw]
+        let t = self.timer
+        t.mode_write(0)
+        t.bitmode_write(if self.bits == 16 then TIMER_BITMODE_16 else TIMER_BITMODE_32)
+        t.prescaler_write(TIMER_PRESCALER_1MHZ)
+        t.cc_write(UP_HALF_CC, self.half())
+        t.cc_write(UP_WRAP_CC, 0)
+        t.cc_write(UP_HALVES_CC, 0)
+        t.events_compare_write(UP_HALF_CC, 0)
+        t.events_compare_write(UP_WRAP_CC, 0)
+        t.intenset_write(UP_INTEN)
+        let irq = self.irq
+        hw.mmio_write(0xE000E400 + irq, 8, 0xFF)
+        hw.mmio_write(0xE000E280 + (irq / 32) * 4, 32, int.shl(1, irq & 31))
+        hw.mmio_write(0xE000E100 + (irq / 32) * 4, 32, int.shl(1, irq & 31))
+        t.tasks_clear_write(1)
+        t.tasks_start_write(1)
+
+    // Microseconds since the counter started.
+    @no_alloc
+    @wrapping
+    fn now_us(self) -> Int [hw]
+        let t = self.timer
+        if (t.intenset_read() & UP_INTEN) != UP_INTEN
+            self.start()
+        let halves = t.cc_read(UP_HALVES_CC)
+        t.tasks_capture_write(UP_CAPTURE_CC, 1)
+        let c = t.cc_read(UP_CAPTURE_CC)
+        let h = self.half()
+        halves * h + (c ^ ((halves & 1) * h))
+
+    @no_alloc
+    fn delay_us(self, us: Int) [hw]
+        if us > 0
+            let end = self.now_us() + us
+            while self.now_us() < end
+                pass
+
+    @no_alloc
+    fn delay_ms(self, ms: Int) [hw]
+        self.delay_us(ms * 1000)
+
+    @no_alloc
+    fn ticks_ms(self) -> Int [hw]
+        self.now_us() / 1000
+
+    @no_alloc
+    fn ticks_us(self) -> Int [hw]
+        self.now_us()
+
+    // A deadline the clock spins out: the arm waits the interval and
+    // resolves the caller's Future with 0 before it returns, so the core
+    // does not sleep and `deadline_irqs` is 0, the true answer.
+    @no_alloc
+    fn after_us_arm(self, us: Int, f: Future) -> Int [hw, mutate]
+        self.delay_us(us)
+        core.rt.future_set(f, 0)
+        0
+
+    @no_alloc
+    fn deadline_disarm(self) -> Bool
+        false
+
+    @no_alloc
+    fn deadline_irqs(self) -> Int
+        0
+
+    // The timer's interrupt: one more half for each compare event, each
+    // event cleared and read back first.
+    @no_alloc
+    fn on_interrupt(self) [hw]
+        let t = self.timer
+        if t.events_compare_read(UP_HALF_CC) != 0
+            t.events_compare_write(UP_HALF_CC, 0)
+            let _ = t.events_compare_read(UP_HALF_CC)
+            t.cc_write(UP_HALVES_CC, t.cc_read(UP_HALVES_CC) + 1)
+        if t.events_compare_read(UP_WRAP_CC) != 0
+            t.events_compare_write(UP_WRAP_CC, 0)
+            let _ = t.events_compare_read(UP_WRAP_CC)
+            t.cc_write(UP_HALVES_CC, t.cc_read(UP_HALVES_CC) + 1)

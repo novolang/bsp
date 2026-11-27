@@ -1,0 +1,17 @@
+# The family runtime of Nordic's nRF53 application core, the nRF5340's.
+# The board's manifest names this directory with `[bsp] runtime`.
+#
+# runtime_contract is the version of the family-runtime contract these
+# files were written for (docs/embedded/runtime-contract.md); a
+# toolchain that speaks another version refuses them.  processor is the
+# processor table's name for the core, and must be the board's.
+[runtime]
+runtime_contract = 1
+processor        = "cortex_m33"
+# The runtime enables the DC/DC converter in SystemInit when a manifest's
+# `[power] dcdc = true` says so; a build for a board whose runtime lacks the
+# key refuses `dcdc = true` by name (docs/manifest.md, the [power] table).
+# The converter is not measured on the nRF5340-DK: no board of
+# this family states `power_dcdc_default`, so an image with no `dcdc` key
+# stays on the LDO (docs/embedded/power.md).
+power_dcdc       = true

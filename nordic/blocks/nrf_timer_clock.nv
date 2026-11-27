@@ -1,0 +1,140 @@
+// nrf_timer_clock — delays and tick counts on a TIMER of Nordic's
+// nRF51, counting microseconds in 32 bits.
+//
+// The nRF51's Cortex-M0 has no cycle counter (Armv6-M has no DWT
+// CYCCNT) and no SysTick, so the HAL's clock is a timer of the chip's
+// own.  The board names the instance, `NrfTimer.of(TIMER0)`: on the
+// nRF51, TIMER0 is the one TIMER that counts in 32 bits, TIMER1 and
+// TIMER2 count in 16 (nRF51 Series Reference Manual v3.0, the TIMER
+// chapter), and the family runtime takes TIMER1 for the scheduler's
+// tick.  The timer runs in timer mode from the 16 MHz clock divided by
+// 2^4, so it counts microseconds and wraps after 71 minutes.
+//
+// The count is read by triggering a capture into one compare register
+// and reading that register back; the CAPTURE task has taken effect by
+// the time the next access to the peripheral completes.  The counter is
+// started on the first reading.  The 64-bit tick counts are the 32-bit
+// count's increments, added up modulo 2^32 at each reading, so they are
+// right while a program reads the clock at least once every 71
+// minutes; a delay reads it continuously.  The timer keeps counting
+// while a debugger halts the core.
+//
+// Errata: of the TIMER anomalies of nRF51822-PAN v2.4, 32 (BITMODE not
+// functional for TIMER0), 33 (one CC register misses the second of two
+// subsequent values) and 34 (quick START-STOP-START) concern revision
+// 1 only; 62 (the SHUTDOWN task through PPI) concerns revision 2, and
+// this driver neither uses SHUTDOWN nor the PPI.  nrf-hal reads its
+// TIMER the same way, a CAPTURE task and then the CC register.
+
+use core.rt
+
+pub peripheral type NrfTimer
+    register TASKS_START at 0x0 : u32
+    register TASKS_STOP at 0x4 : u32
+    register TASKS_CLEAR at 0xC : u32
+    register TASKS_CAPTURE[4] at 0x40 stride 4 : u32
+    register MODE at 0x504 : u32
+    register BITMODE at 0x508 : u32
+    register PRESCALER at 0x510 : u32
+    register CC[4] at 0x540 stride 4 : u32
+
+// BITMODE 3 is 32 bits; PRESCALER 4 divides the 16 MHz clock to 1 MHz.
+// The count is captured into CC[3], which nothing else uses.
+let TIMER_BITMODE_32 = 3
+let TIMER_PRESCALER_1MHZ = 4
+let TIMER_CAPTURE_CC = 3
+
+// The counter's state: started or not, the last reading, and the
+// microseconds since the start.
+var tm_started = false
+var tm_last = 0
+var tm_total_us = 0
+
+pub @value
+struct NrfTimerClock
+    timer: NrfTimer
+
+impl NrfTimerClock
+    @no_alloc
+    fn start(self) [hw, mutate]
+        self.timer.mode_write(0)
+        self.timer.bitmode_write(TIMER_BITMODE_32)
+        self.timer.prescaler_write(TIMER_PRESCALER_1MHZ)
+        self.timer.tasks_clear_write(1)
+        self.timer.tasks_start_write(1)
+        tm_last = 0
+        tm_started = true
+
+    // Microseconds since the counter started.
+    @no_alloc
+    fn now_us(self) -> Int [hw, mutate]
+        if not tm_started
+            self.start()
+        self.timer.tasks_capture_write(TIMER_CAPTURE_CC, 1)
+        let c = self.timer.cc_read(TIMER_CAPTURE_CC)
+        tm_total_us = tm_total_us + ((c - tm_last) & 0xFFFFFFFF)
+        tm_last = c
+        tm_total_us
+
+    @no_alloc
+    fn delay_us(self, us: Int) [hw, mutate]
+        if us > 0
+            let end = self.now_us() + us
+            while self.now_us() < end
+                pass
+
+    @no_alloc
+    fn delay_ms(self, ms: Int) [hw, mutate]
+        self.delay_us(ms * 1000)
+
+    @no_alloc
+    fn ticks_ms(self) -> Int [hw, mutate]
+        self.now_us() / 1000
+
+    @no_alloc
+    fn ticks_us(self) -> Int [hw, mutate]
+        self.now_us()
+
+    // A deadline the clock spins out: the arm waits the interval and
+    // resolves the caller's Future with 0 before it returns, so the core
+    // does not sleep and `deadline_irqs` is 0, the true answer.
+    @no_alloc
+    fn after_us_arm(self, us: Int, f: Future) -> Int [hw, mutate]
+        self.delay_us(us)
+        core.rt.future_set(f, 0)
+        0
+
+    @no_alloc
+    fn deadline_disarm(self) -> Bool
+        false
+
+    @no_alloc
+    fn deadline_irqs(self) -> Int
+        0
+
+// Whether the TIMER the driver started holds the internal oscillator (1)
+// or not (0), kept by `core.power.hold_flag`.
+static TM_HELD : [u8; 1]
+
+// What the clock needs from the clocks.  A running TIMER pins the
+// high-frequency clock, and the internal oscillator is enough (nRF52840
+// Product Specification, TIMER running: 418 uA on the internal
+// oscillator, 646 uA on the crystal), so `pins` names HFINT.  `suspend`
+// stops the TIMER, whose count then stands still: the clock loses the time
+// that passes while it is suspended, and a program that keeps time on it
+// takes its time from another source across a suspend.  `resume` starts the
+// count again from where it stopped.  The hold is the policy's, taken by
+// `resume`; `start` takes none.
+impl Powered for NrfTimerClock
+    fn pins(self) -> Int
+        int.shl(1, core.power.HFINT)
+
+    @no_alloc
+    fn suspend(self) [hw, mutate]
+        self.timer.tasks_stop_write(1)
+        core.power.release_flag(core.power.HFINT, addr_of(TM_HELD))
+
+    @no_alloc
+    fn resume(self) [hw, mutate]
+        self.timer.tasks_start_write(1)
+        core.power.hold_flag(core.power.HFINT, addr_of(TM_HELD))

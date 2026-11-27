@@ -1,0 +1,1065 @@
+// nrf52/radio_nrf52.nv — the `Radio` and `Timebase` of the nRF52840: the RADIO peripheral for
+// LE 1M, LE 2M and LE Coded, TIMER0 as the Link Layer's clock, and the PPI channels that stamp
+// the radio's events into the timer.  The radio program that uses them is
+// `noble-controller/src/ll_air.nv`; this file is the part of it that knows a register.
+//
+// The interframe spacing.  Both turn-arounds of an exchange, the end of an advertisement to the
+// receiver and the end of a request to the answer, are the radio's own: the shortcuts END to
+// DISABLE and DISABLED to TXEN or RXEN, with READY to START, and TIFS set to 150 microseconds,
+// make the radio start the next packet T_IFS after the last bit of the last one (nRF52840
+// Product Specification, RADIO, Interframe spacing).  The shortcuts use the END event on every
+// PHY, the one the vendor's Link Layer for the part uses for LE Coded as well; PHYEND, which the part
+// raises later than the last bit when a packet carries direction finding octets, is not used.  The
+// radio times the turn-around from the legacy ramp-up, which is the mode the program uses; the
+// fast ramp-up (MODECNF0.RU = 1, about 40 microseconds from TXEN or RXEN to READY) is selected
+// by `ramp(true)` for the start of a packet that no turn-around precedes and is left again by
+// `ramp(false)`.
+//
+// The clock.  The Link Layer's time is TIMER0, which counts the 16 MHz peripheral clock of the
+// 32 MHz crystal; `now_us` extends its 32 bits (268 seconds) to 64 and answers microseconds.  The
+// board's `hal.timer` is TIMER1 and RTC0 is left to a sleeping Controller, so the Link Layer owns
+// TIMER0 alone.  The radio's events are captured by the timer through the PPI: END into CC[1] and
+// ADDRESS into CC[2], and CC[3] takes the reading of the counter.
+//
+// The measurements.  The turn-around of an answer is the time from the END of the request to the
+// ADDRESS of the answer, less the 40 microseconds of preamble and access address (the figure
+// the receiver's chain delay of 9.4 microseconds and the transmitter's of 0.6 shift on air is not
+// subtracted: the measurement is of the events, and the sum is what the program judges); the time of
+// an access address (`address_mark` and `mark_us`) is the capture of its ADDRESS event.
+//
+// The ramp-ups and chain delays are those of the vendor's Link Layer for the part, which it
+// measured with sniffer logs (`radio_nrf52840.h`: TXEN to the first bit 140.9, 144.9, 132.2 and
+// 121.8 microseconds at LE 1M, LE 2M, LE Coded S=2 and LE Coded S=8 with the radio's own
+// interframe space, 40.9, 40.0 and 42.3 in the fast mode; RXEN to a listening receiver 140.3,
+// 144.8, 130.2 and 120.2, 40.3 in the fast mode; the receiver's chain delay 9.4, 5.0, 24.6 and 29.6).
+// They were not measured on a board of this lane; `planning/RADIO-BACKEND-NRF52840.md` lists
+// each constant with its source and whether a bench run confirmed it.
+//
+// Errata.  Erratum 182 (the radio's fixes of anomalies 102, 106 and 107) and the RAM bus priorities
+// are written by the family runtime's SystemInit.  Erratum 191 (LE Coded on revision 3 and later of
+// the part) needs the write `write_phy` makes to a register of the RADIO that the Product
+// Specification does not name.
+//
+// The radio's buffers: RAM for the packets the radio moves, five of 260 octets (`BUF_TX`,
+// `BUF_RX`, `BUF_ANS`, `BUF_CUR`, `BUF_NXT`), at 260 octets from one another: a data PDU is at most 257
+// octets, with the header, 251 octets of payload and the MIC, which a copy by words rounds up to 260.
+
+use ll_pdu
+use ll_radio
+use std.test
+use ll_phy
+use ll_cs_radio
+use pdu_mem
+use nrf52_radio
+
+// The program's work on one octet of a payload, in nanoseconds (`Radio.octet_work_ns`).  The loops
+// that cut an SDU into payloads and put them together take 3,000 nanoseconds an octet on the
+// nRF54LM20 at 128 MHz (`radio_nrf54.nv`, the figure of an encrypted stream); the Cortex-M4 of the
+// nRF52840 runs at 64 MHz, so the figure is doubled.  The budgets of the arbiter's lead and guard (`ll_radio.work_us`) grow
+// with it in the same proportion.  The per-octet cost of a plain stream on this chip was measured at about 2 microseconds an octet
+// (the copy of `ll_iso.tx_build`), and not that of the loops of an SDU.
+const OCTET_WORK_NS = 6000
+
+// The ramp-up of the transmitter in the legacy mode, in microseconds from TXEN to the first bit, at
+// LE 1M, LE 2M, LE Coded S=2 and LE Coded S=8 (the vendor's figures, rounded to the nearest).
+const TX_RAMP_1M_US = 141
+const TX_RAMP_2M_US = 145
+const TX_RAMP_S2_US = 132
+const TX_RAMP_S8_US = 122
+
+// The ramp-up of the receiver in the legacy mode, from RXEN to a receiver that listens (rounded up).
+const RX_RAMP_1M_US = 141
+const RX_RAMP_2M_US = 145
+const RX_RAMP_S2_US = 131
+const RX_RAMP_S8_US = 121
+
+// The ramp-up of the fast mode, either direction (rounded up): 40.9 and 40.3 at LE 1M, 40.0 and 40.3 at
+// LE 2M, 42.3 and 40.3 at LE Coded.
+const FAST_RAMP_1M_US = 41
+const FAST_RAMP_2M_US = 41
+const FAST_RAMP_CODED_US = 43
+
+// The delay between the first bit of an access address on air and the ADDRESS event of a received
+// packet (the receiver's chain delay, rounded up): 9.4, 5.0, 24.6 and 29.6 microseconds at LE 1M, LE 2M,
+// LE Coded S=2 and LE Coded S=8.
+const RX_CHAIN_1M_US = 10
+const RX_CHAIN_2M_US = 5
+const RX_CHAIN_S2_US = 25
+const RX_CHAIN_S8_US = 30
+
+// The value written to RADIO.TIFS.  The radio compensates for its own ramp-up and chain delays, so
+// the register holds the interframe space of the specification.
+const TIFS_REG_US = 150
+
+// The microseconds by which the radio starts a transmitter of LE Coded with S=2 later than one of the other codings after the same
+// register.  With the register at 150 an Ellisys capture of 2026-11-23 measured the first bit of an S=2 packet 161.1 to 161.6
+// microseconds (mean 161.45, n 71) after the last bit of an S=8 packet, and that of an S=8 packet after an S=8 packet 151.45
+// (n 110), against 150.3 on LE 1M and 150.40 on LE 2M.  The register of S=2 is shorter by the difference.
+const TIFS_S2_LATE_US = 10
+
+// The microseconds by which LE Coded's interframe space is longer than the register: 151.45 on air with 150 written (S=8 after S=8).
+// The register of LE Coded is written that much shorter.
+const TIFS_CODED_LATE_US = 1
+
+// Spins before a wait on the radio is given up (about a second at 64 MHz).
+const SPINS = 2000000
+
+// Spins before the CRC verdict of a packet that ended is given up.
+const CRC_SPINS = 10000
+
+// RAM for the five packet buffers, 260 octets each, and three octets to put the first on a word
+// boundary.  A sealed data PDU is at most 257 octets, and `pdu_mem.put` copies it as 65 words, so the
+// last buffer needs 260 octets.
+static RFMEM : [u8; 1304]
+
+// The octets between two buffers.
+const BUF_STRIDE = 260
+
+// PCNF0 for LE 1M: LFLEN 8 bits, S0LEN 1 octet, S1 left out, PLEN 8 bits.
+const PCNF0_1M = 8 + 256
+
+// The registers of the CLOCK the radio's start-up reads and writes: the crystal's start task and
+// its status (bit 16: running, bit 0: the crystal is the source).
+const CLOCK_TASKS_HFCLKSTART = 0x40000000
+const CLOCK_HFCLKSTAT = 0x4000040C
+const HFCLKSTAT_XTAL_RUNNING = 0x10001
+
+// The reads of the status before `start_crystal` gives up on the crystal: about a second at 64 MHz.  The
+// crystal runs in under a millisecond; the bound keeps a board without it from hanging.
+const XO_SPINS = 2000000
+
+// The core's cycle counter, DWT.CYCCNT.
+const DWT_CYCCNT = 0xE0001004
+
+// The PPI channels of the measurements and the timer's registers that hold them: END to CC[1], ADDRESS to
+// CC[2].  CC[3] takes the reading of the counter.
+const CH_END = 0
+const CH_ADDRESS = 1
+const CC_END = 1
+const CC_ADDRESS = 2
+const CC_NOW = 3
+
+// The timer's capture tasks and the radio's events, which the PPI channels connect.
+const TIMER0_TASKS_CAPTURE_1 = 0x40008044
+const TIMER0_TASKS_CAPTURE_2 = 0x40008048
+const RADIO_EVENTS_END = 0x4000110C
+const RADIO_EVENTS_ADDRESS = 0x40001104
+
+// The timer's ticks in a microsecond.
+const TICKS_PER_US = 16
+
+// The register of the RADIO that erratum 191 names, and the FICR words that say whether the part has the erratum.
+const RADIO_ERRATUM_191 = 0x40001740
+const FICR_ERRATUM_191_PART = 0x10000130
+const FICR_ERRATUM_191_REV = 0x10000134
+
+// The clock's state: the last TIMER0 reading and the number of times the 32 bits have wrapped.  A
+// reading is taken at least every 268 seconds, which the main loop does many times a millisecond.
+@value
+struct Nrf52Air
+    last: Int
+    wraps: Int
+    phy: Int
+    s8: Bool
+    maxlen: Int
+    rssi: Int
+    fast: Bool
+
+@tier(embedded)
+fn air_new() -> Nrf52Air
+    Nrf52Air { last: 0, wraps: 0, phy: ll_phy.PHY_1M, s8: true, maxlen: ll_radio.ADV_MAXLEN, rssi: 127, fast: false }
+
+// ── The transmit power ──────────────────────────────────────────────
+
+// The level of RADIO.TXPOWER nearest `dbm` (nRF52840 Product Specification, TXPOWER): +8 to +2 dBm in
+// steps of 1, then 0, -4, -8, -12, -16, -20 and -40.  A level between two is rounded up.
+fn snap_dbm(dbm: Int) -> Int
+    if dbm >= 8
+        return 8
+    if dbm >= 2
+        return dbm
+    if dbm >= -3
+        if dbm > 0
+            return 2
+        return 0
+    if dbm >= -7
+        return -4
+    if dbm >= -11
+        return -8
+    if dbm >= -15
+        return -12
+    if dbm >= -19
+        return -16
+    if dbm >= -39
+        return -20
+    -40
+
+// The TXPOWER value of a level `snap_dbm` returned: the level as a signed octet.
+fn power_reg(dbm: Int) -> Int
+    dbm & 0xFF
+
+// ── The handles ─────────────────────────────────────────────────────
+
+fn radio() -> Nrf52RadioRegs
+    Nrf52RadioRegs { base: RADIO_BASE }
+
+fn timer() -> Nrf52AirTimer
+    Nrf52AirTimer { base: TIMER0_BASE }
+
+fn ppi() -> Nrf52AirPpi
+    Nrf52AirPpi { base: PPI_BASE }
+
+// The buffers, on word boundaries.
+fn mem() -> Int
+    (addr_of(RFMEM) + 3) & (0 - 4)
+
+fn buf_addr(buf: Int) -> Int
+    mem() + buf * BUF_STRIDE
+
+// ── Bring-up ────────────────────────────────────────────────────────
+
+// Start the 32 MHz crystal and wait for the clock to run from it.  The start task is idempotent: a
+// crystal the runtime or a driver started already is running at once.
+fn start_crystal() [hw, mutate]
+    hw.mmio_write(CLOCK_TASKS_HFCLKSTART, 32, 1)
+    var spins = 0
+    while (hw.mmio_read(CLOCK_HFCLKSTAT, 32) & HFCLKSTAT_XTAL_RUNNING) != HFCLKSTAT_XTAL_RUNNING and spins < XO_SPINS
+        spins = spins + 1
+
+// Whether the part has erratum 191 (LE Coded on revision 3 and later of the nRF52840).
+fn has_erratum_191() -> Bool [hw]
+    hw.mmio_read(FICR_ERRATUM_191_PART, 32) == 8 and hw.mmio_read(FICR_ERRATUM_191_REV, 32) != 0
+
+// The radio's set-up for LE 1M with the access address `aa`, the CRC seed `crc_init` and packets of at
+// most `maxlen` octets of payload: the mode, the packet layout (S0 one octet, LENGTH eight bits, no
+// S1, little-endian, whitened), the access address as logical address 0 for transmit and receive, the
+// CRC (24 bits, polynomial 0x00065B, address skipped), the legacy ramp-up, the interframe space and 0
+// dBm.
+fn configure_1m(aa: Int, crc_init: Int, maxlen: Int) [hw, mutate]
+    let r = radio()
+    write_phy(ll_phy.PHY_1M, false)
+    r.modecnf0_write(MODECNF0_DTX_CENTER)
+    r.txpower_write(0)
+    r.pcnf1_write(maxlen | int.shl(3, 16) | int.shl(1, 25))
+    r.base0_write(int.shl(aa & 0xFFFFFF, 8))
+    r.prefix0_write(int.shr_logical(aa, 24) & 0xFF)
+    r.txaddress_write(0)
+    r.rxaddresses_write(1)
+    r.crccnf_write(3 | int.shl(1, 8))
+    r.crcpoly_write(0x00065B)
+    r.crcinit_write(crc_init)
+    r.tifs_write(TIFS_REG_US)
+
+// MODECNF0: the transmitter's value while idle, centred (bits 8 and 9), and the ramp-up mode in bit 0.
+const MODECNF0_DTX_CENTER = 512
+
+// The radio's set-up for the Link Layer: the clock, LE 1M, the advertising access address and CRC, the
+// legacy ramp-up, 150 microseconds of TIFS, the measurement channels and the cycle counter.
+fn air_init(var air: Nrf52Air) [hw, mutate]
+    hw.mmio_write(0xE000EDFC, 32, hw.mmio_read(0xE000EDFC, 32) | 0x1000000)
+    hw.mmio_write(0xE0001000, 32, hw.mmio_read(0xE0001000, 32) | 1)
+    start_crystal()
+    configure_1m(ll_radio.ADV_ACCESS_ADDRESS, ll_radio.ADV_CRC_INIT, ll_radio.ADV_MAXLEN)
+    air.last = 0
+    air.wraps = 0
+    air.phy = ll_phy.PHY_1M
+    air.maxlen = ll_radio.ADV_MAXLEN
+    let t = timer()
+    t.tasks_stop_write(1)
+    t.mode_write(0)
+    t.bitmode_write(3)
+    t.prescaler_write(0)
+    t.tasks_clear_write(1)
+    t.tasks_start_write(1)
+    // END -> PPI channel 0 -> TIMER0 capture 1, ADDRESS -> PPI channel 1 -> TIMER0 capture 2.
+    let p = ppi()
+    p.ch_eep_write(CH_END, RADIO_EVENTS_END)
+    p.ch_tep_write(CH_END, TIMER0_TASKS_CAPTURE_1)
+    p.ch_eep_write(CH_ADDRESS, RADIO_EVENTS_ADDRESS)
+    p.ch_tep_write(CH_ADDRESS, TIMER0_TASKS_CAPTURE_2)
+    p.chenset_write(int.shl(1, CH_END) | int.shl(1, CH_ADDRESS))
+
+// ── The clock ───────────────────────────────────────────────────────
+
+// The counter's value: the capture task copies it to CC[3].
+fn timer_now() -> Int [hw, mutate]
+    let t = timer()
+    t.tasks_capture_write(CC_NOW, 1)
+    t.cc_read(CC_NOW) & 0xFFFFFFFF
+
+// The time of TIMER0 in 16 MHz ticks over 64 bits.
+fn now_ticks(var air: Nrf52Air) -> Int [hw, mutate]
+    let t = timer_now()
+    if t < air.last
+        air.wraps = air.wraps + 1
+    air.last = t
+    int.shl(air.wraps, 32) | t
+
+impl Timebase[hw, mutate] for Nrf52Air
+    fn now_us(var self) -> Int [hw, mutate]
+        now_ticks(var self) / TICKS_PER_US
+
+    fn stamp(var self) -> Int [hw, mutate]
+        timer_now()
+
+    fn stamps_per_us(var self) -> Int [hw, mutate]
+        TICKS_PER_US
+
+    fn cycles(var self) -> Int [hw, mutate]
+        hw.mmio_read(DWT_CYCCNT, 32)
+
+    fn wait_until(var self, t: Int) [hw, mutate]
+        for _ in 0..SPINS
+            if now_ticks(var self) / TICKS_PER_US >= t
+                break
+
+// ── The radio ───────────────────────────────────────────────────────
+
+// Write the mode and the preamble of `phy`, and the radio's fix for erratum 191 where the part
+// has it: LE Coded sets the fix and the other PHYs clear it.
+fn write_phy(phy: Int, s8: Bool) [hw, mutate]
+    let r = radio()
+    let fix = has_erratum_191()
+    if phy == ll_phy.PHY_2M
+        r.mode_write(4)
+        r.pcnf0_write(PCNF0_1M | int.shl(1, 24))
+        if fix
+            hw.mmio_write(RADIO_ERRATUM_191, 32, hw.mmio_read(RADIO_ERRATUM_191, 32) & 0x7FFFFFFF)
+    else if phy == ll_phy.PHY_CODED
+        var mode = 6
+        if s8
+            mode = 5
+        r.mode_write(mode)
+        r.pcnf0_write(PCNF0_1M | int.shl(3, 24) | int.shl(2, 22) | int.shl(3, 29))
+        if fix
+            hw.mmio_write(RADIO_ERRATUM_191, 32, (hw.mmio_read(RADIO_ERRATUM_191, 32) & 0x7FFF00FF) | 0x80000000 | int.shl(196, 8))
+    else
+        r.mode_write(3)
+        r.pcnf0_write(PCNF0_1M)
+        if fix
+            hw.mmio_write(RADIO_ERRATUM_191, 32, hw.mmio_read(RADIO_ERRATUM_191, 32) & 0x7FFFFFFF)
+
+// How long a packet that has begun can take to end, in microseconds: the longest the program
+// asked the radio to receive on the PHY in force, and a margin.
+fn packet_wait(var air: Nrf52Air) -> Int
+    ll_phy.air_us(air.phy, true, 2 + air.maxlen) + 24
+
+// The ramp-up of the transmitter on `phy` in the legacy mode, from TXEN to the first bit.
+fn tx_ramp_of(phy: Int, s8: Bool) -> Int
+    if phy == ll_phy.PHY_2M
+        return TX_RAMP_2M_US
+    if phy == ll_phy.PHY_CODED
+        if s8
+            return TX_RAMP_S8_US
+        return TX_RAMP_S2_US
+    TX_RAMP_1M_US
+
+// The ramp-up of the receiver on `phy` in the legacy mode, from RXEN to a listening receiver.
+fn rx_ramp_of(phy: Int, s8: Bool) -> Int
+    if phy == ll_phy.PHY_2M
+        return RX_RAMP_2M_US
+    if phy == ll_phy.PHY_CODED
+        if s8
+            return RX_RAMP_S8_US
+        return RX_RAMP_S2_US
+    RX_RAMP_1M_US
+
+// The ramp-up of the fast mode on `phy`, either direction.
+fn fast_ramp_of(phy: Int) -> Int
+    if phy == ll_phy.PHY_2M
+        return FAST_RAMP_2M_US
+    if phy == ll_phy.PHY_CODED
+        return FAST_RAMP_CODED_US
+    FAST_RAMP_1M_US
+
+// The longest ramp-up on `phy`, transmitter or receiver, in the legacy mode or the fast one: the
+// longest of the two codings of LE Coded.
+fn ramp_of(phy: Int, fast: Bool) -> Int
+    if fast
+        return fast_ramp_of(phy)
+    ll_phy.greater(ll_phy.greater(tx_ramp_of(phy, false), tx_ramp_of(phy, true)),
+                   ll_phy.greater(rx_ramp_of(phy, false), rx_ramp_of(phy, true)))
+
+// The delay of the ADDRESS event of a received packet after its access address on air, on `phy`.
+fn rx_chain_of(phy: Int, s8: Bool) -> Int
+    if phy == ll_phy.PHY_2M
+        return RX_CHAIN_2M_US
+    if phy == ll_phy.PHY_CODED
+        if s8
+            return RX_CHAIN_S8_US
+        return RX_CHAIN_S2_US
+    RX_CHAIN_1M_US
+
+// The value of RADIO.TIFS for a transmitter on `phy` answering a packet whose coding `rx_s2` says: the interframe space on LE 1M and
+// LE 2M, and on LE Coded the register less what that coding is late.  A packet of S=2 after a packet of S=2 was not measured, so the
+// register does not tell the two answered codings apart.
+fn tifs_reg_of(phy: Int, s8: Bool, rx_s2: Bool) -> Int
+    var base = TIFS_REG_US
+    if phy == ll_phy.PHY_CODED
+        base = base - TIFS_CODED_LATE_US
+    ll_radio.tifs_register_us(base, phy, s8, rx_s2, TIFS_S2_LATE_US, 0)
+
+// The shortcuts of `arm`: READY starts the packet and END disables the radio; DISABLED starts the transmitter or the
+// receiver, TIFS after; ADDRESS starts the signal strength sample and DISABLED stops it.
+fn shorts_of(next: Int, rssi: Bool) -> Int
+    var shorts = SHORT_READY_START | SHORT_END_DISABLE
+    if next == ll_radio.THEN_TX
+        shorts = shorts | SHORT_DISABLED_TXEN
+    if next == ll_radio.THEN_RX
+        shorts = shorts | SHORT_DISABLED_RXEN
+    if rssi
+        shorts = shorts | SHORT_ADDRESS_RSSISTART | SHORT_DISABLED_RSSISTOP
+    shorts
+
+// Spin until the event register at `at` is raised, or `limit` microseconds have passed on the
+// clock: true when the event came.  The clock is read every 16 spins.
+fn wait_event(var air: Nrf52Air, at: Int, limit: Int) -> Bool [hw, mutate]
+    for i in 0..SPINS
+        if hw.mmio_read(at, 32) != 0
+            return true
+        if (i & 15) == 15 and now_ticks(var air) / TICKS_PER_US >= limit
+            return false
+    false
+
+impl Radio[hw, mutate] for Nrf52Air
+    fn tx_lead_us(var self) -> Int [hw, mutate]
+        if self.fast
+            return fast_ramp_of(self.phy)
+        tx_ramp_of(self.phy, self.s8)
+
+    fn rx_lead_us(var self) -> Int [hw, mutate]
+        var ramp = rx_ramp_of(self.phy, self.s8)
+        if self.fast
+            ramp = fast_ramp_of(self.phy)
+        ramp + ll_radio.RX_MARGIN_US
+
+    // MODECNF0.RU selects the fast ramp-up on this chip, so the answer is true.
+    fn has_fast_ramp(var self) -> Bool [hw, mutate]
+        true
+
+    fn ramp_us(var self, phy: Int, fast: Bool) -> Int [hw, mutate]
+        ramp_of(phy, fast)
+
+    // The RADIO of the nRF52840 has the modes Ble_1Mbit, Ble_2Mbit, Ble_LR125Kbit and Ble_LR500Kbit.
+    fn supports_phy(var self, phy: Int) -> Bool [hw, mutate]
+        phy >= ll_phy.PHY_1M and phy <= ll_phy.PHY_CODED
+
+    // What the program takes for an octet of a payload on this chip (see `OCTET_WORK_NS`).
+    fn octet_work_ns(var self) -> Int [hw, mutate]
+        OCTET_WORK_NS
+
+    fn config(var self, aa: Int, crc_init: Int, maxlen: Int) [hw, mutate]
+        configure_1m(aa, crc_init, maxlen)
+        self.fast = false
+        self.phy = ll_phy.PHY_1M
+        self.maxlen = maxlen
+
+    // MODECNF0.RU: 1 is the fast ramp-up, 0 the legacy one.
+    fn ramp(var self, fast: Bool) [hw, mutate]
+        self.fast = fast
+        if fast
+            radio().modecnf0_write(MODECNF0_DTX_CENTER | 1)
+        else
+            radio().modecnf0_write(MODECNF0_DTX_CENTER)
+
+    fn phy(var self, phy: Int, s8: Bool) [hw, mutate]
+        self.phy = phy
+        self.s8 = s8
+        write_phy(phy, s8)
+        radio().tifs_write(tifs_reg_of(phy, s8, false))
+
+    fn channel(var self, ch: Int) [hw, mutate]
+        let r = radio()
+        r.frequency_write(nrf52_radio.channel_mhz(ch) - 2400)
+        r.datawhiteiv_write(0x40 | ch)
+
+    // PCNF1 as `configure_1m` writes it, with the whitening bit as asked.
+    fn whitening(var self, on: Bool) [hw, mutate]
+        var v = self.maxlen | int.shl(3, 16)
+        if on
+            v = v | int.shl(1, 25)
+        radio().pcnf1_write(v)
+
+    fn power(var self, dbm: Int) -> Int [hw, mutate]
+        let level = snap_dbm(dbm)
+        radio().txpower_write(power_reg(level))
+        level
+
+    // The radio needs no power state held: a start takes the same time in both of the CPU's states.
+    fn hold(var self) [hw, mutate]
+        pass
+
+    fn release(var self) [hw, mutate]
+        pass
+
+    fn packet(var self, buf: Int) [hw, mutate]
+        radio().packetptr_write(buf_addr(buf))
+
+    fn arm(var self, next: Int, rssi: Bool) [hw, mutate]
+        radio().shorts_write(shorts_of(next, rssi))
+
+    fn disarm(var self) [hw, mutate]
+        radio().shorts_write(0)
+
+    fn start_tx(var self) [hw, mutate]
+        hw.compiler_fence()
+        radio().tasks_txen_write(1)
+
+    fn start_rx(var self) [hw, mutate]
+        hw.compiler_fence()
+        radio().tasks_rxen_write(1)
+
+    // No shortcut, the DISABLE task, and the wait.
+    fn halt(var self) [hw, mutate]
+        let r = radio()
+        r.shorts_write(0)
+        r.tasks_disable_write(1)
+        let _d = self.wait_disabled()
+        r.shorts_write(0)
+
+    fn wait_disabled(var self) -> Bool [hw, mutate]
+        let r = radio()
+        for _ in 0..SPINS
+            if r.state_read() == RADIO_DISABLED
+                return true
+        false
+
+    fn clear_all(var self) [hw, mutate]
+        let r = radio()
+        r.events_address_write(0)
+        r.events_end_write(0)
+        r.events_disabled_write(0)
+        r.events_crcok_write(0)
+        r.events_crcerror_write(0)
+
+    fn clear_address(var self) [hw, mutate]
+        radio().events_address_write(0)
+
+    fn clear_packet(var self) [hw, mutate]
+        let r = radio()
+        r.events_address_write(0)
+        r.events_end_write(0)
+        r.events_crcok_write(0)
+        r.events_crcerror_write(0)
+
+    fn clear_done(var self) [hw, mutate]
+        let r = radio()
+        r.events_end_write(0)
+        r.events_disabled_write(0)
+        r.events_crcok_write(0)
+        r.events_crcerror_write(0)
+
+    fn address_seen(var self) -> Bool [hw, mutate]
+        radio().events_address_read() != 0
+
+    fn wait_address(var self, limit: Int) -> Bool [hw, mutate]
+        wait_event(var self, RADIO_EVENTS_ADDRESS, limit)
+
+    // The END of the packet on air.  The wait is the longest packet the radio was asked for and a ramp-up
+    // (`packet_wait`: the wait may begin at the start of the transmitter), so a packet that stopped part
+    // way is known within a packet's time.
+    fn wait_phyend(var self) -> Bool [hw, mutate]
+        let limit = now_ticks(var self) / TICKS_PER_US + packet_wait(var self) + ramp_of(self.phy, false)
+        wait_event(var self, RADIO_EVENTS_END, limit)
+
+    // Wait for the END of the packet being received and for its CRC verdict.
+    fn wait_rx(var self) -> Int [hw, mutate]
+        let r = radio()
+        let limit = now_ticks(var self) / TICKS_PER_US + packet_wait(var self)
+        if not wait_event(var self, RADIO_EVENTS_END, limit)
+            return ll_radio.RX_TIMEOUT
+        // The sample of the access address is read now: the turn to the transmitter that follows a packet by
+        // shortcut clears it.
+        self.rssi = r.rssisample_read() & 0x7F
+        for _ in 0..CRC_SPINS
+            if r.events_crcok_read() != 0 or r.events_crcerror_read() != 0
+                break
+        if r.events_crcok_read() != 0
+            ll_radio.RX_GOOD
+        else
+            ll_radio.RX_BAD
+
+    fn rssi_dbm(var self) -> Int [hw, mutate]
+        0 - self.rssi
+
+    fn address_mark(var self) -> Int [hw, mutate]
+        timer().cc_read(CC_ADDRESS) & 0xFFFFFFFF
+
+    // The time, in microseconds, of the TIMER0 value `mark` that a PPI capture stored not long ago.
+    fn mark_us(var self, mark: Int) -> Int [hw, mutate]
+        let now = now_ticks(var self)
+        let back = (now - mark) & 0xFFFFFFFF
+        (now - back) / TICKS_PER_US
+
+    // The receiver's chain delay of the PHY and coding in force (the vendor's figure, not measured here).
+    fn rx_stamp_us(var self) -> Int [hw, mutate]
+        rx_chain_of(self.phy, self.s8)
+
+    // The turn-around the events show: the END capture to the ADDRESS capture, less the preamble and the access address.
+    fn turnaround_ns(var self) -> Int [hw, mutate]
+        let t = timer()
+        let ticks = (t.cc_read(CC_ADDRESS) - t.cc_read(CC_END)) & 0xFFFFFFFF
+        (ticks * 125) / 2 - self.tx_address_us(self.phy) * 1000
+
+    // cov: skip — `pdu_mem` reads the octets of a `Vec` through a 32-bit address, which a 64-bit host does not map; the bench runs it
+    fn put(var self, buf: Int, var p: Pdu) [hw, mutate]
+        pdu_mem.put(buf_addr(buf), var p)
+
+    fn read(var self, buf: Int, var p: Pdu, from: Int, to: Int) [hw, mutate]
+        let at = buf_addr(buf)
+        for i in from..to
+            p.b[i] = hw.mem_read8(at + i) as u8
+
+    // cov: skip — `pdu_mem` reads the octets of a `Vec` through a 32-bit address, which a 64-bit host does not map; the bench runs it
+    fn read_pdu(var self, buf: Int, var p: Pdu, n: Int) [hw, mutate]
+        pdu_mem.get(buf_addr(buf), var p, n)
+
+    fn octet(var self, buf: Int, at: Int) -> Int [hw, mutate]
+        hw.mem_read8(buf_addr(buf) + at)
+
+    fn set_octet(var self, buf: Int, at: Int, v: Int) [hw, mutate]
+        hw.mem_write8(buf_addr(buf) + at, v)
+
+// The RADIO of the nRF52840 measures no round-trip time or phase (Channel Sounding needs the nRF54L's), so the radio is a
+// `CsRadio` that answers none and every method keeps its body.
+impl CsRadio[] for Nrf52Air
+
+// ── Tests ───────────────────────────────────────────────────────────
+//
+// On a host the registers are cells the runtime keeps: a test sets an event or a capture register and the backend reads it.  A write
+// to a task register changes nothing, so the tests read back the registers the backend configures.
+
+fn reg(off: Int) -> Int [hw]
+    hw.mmio_read(RADIO_BASE + off, 32)
+
+fn set_reg(off: Int, v: Int) [hw, mutate]
+    hw.mmio_write(RADIO_BASE + off, 32, v)
+
+// The five events the backend clears: ADDRESS, END, DISABLED, CRCOK and CRCERROR.
+fn set_events(v: Int) [hw, mutate]
+    set_reg(0x104, v)
+    set_reg(0x10C, v)
+    set_reg(0x110, v)
+    set_reg(0x130, v)
+    set_reg(0x134, v)
+
+// The timer's capture registers: CC[n].
+fn set_cc(n: Int, v: Int) [hw, mutate]
+    hw.mmio_write(TIMER0_BASE + 0x540 + 4 * n, 32, v)
+
+@test
+fn test_the_transmit_power_rounds_up_to_a_level_of_the_chip()
+    test.assert_eq(snap_dbm(20), 8)
+    test.assert_eq(snap_dbm(8), 8)
+    test.assert_eq(snap_dbm(5), 5)
+    test.assert_eq(snap_dbm(2), 2)
+    test.assert_eq(snap_dbm(1), 2)
+    test.assert_eq(snap_dbm(0), 0)
+    test.assert_eq(snap_dbm(-3), 0)
+    test.assert_eq(snap_dbm(-4), -4)
+    test.assert_eq(snap_dbm(-7), -4)
+    test.assert_eq(snap_dbm(-8), -8)
+    test.assert_eq(snap_dbm(-11), -8)
+    test.assert_eq(snap_dbm(-12), -12)
+    test.assert_eq(snap_dbm(-15), -12)
+    test.assert_eq(snap_dbm(-16), -16)
+    test.assert_eq(snap_dbm(-19), -16)
+    test.assert_eq(snap_dbm(-20), -20)
+    test.assert_eq(snap_dbm(-39), -20)
+    test.assert_eq(snap_dbm(-40), -40)
+    test.assert_eq(snap_dbm(-80), -40)
+
+@test
+fn test_the_power_register_is_the_level_as_a_signed_octet()
+    test.assert_eq(power_reg(8), 0x08)
+    test.assert_eq(power_reg(0), 0x00)
+    test.assert_eq(power_reg(-4), 0xFC)
+    test.assert_eq(power_reg(-20), 0xEC)
+    test.assert_eq(power_reg(-40), 0xD8)
+
+@test
+fn test_the_ramp_ups_follow_the_phy_and_the_coding()
+    test.assert_eq(tx_ramp_of(ll_phy.PHY_1M, false), 141)
+    test.assert_eq(tx_ramp_of(ll_phy.PHY_2M, true), 145)
+    test.assert_eq(tx_ramp_of(ll_phy.PHY_CODED, false), 132)
+    test.assert_eq(tx_ramp_of(ll_phy.PHY_CODED, true), 122)
+    test.assert_eq(rx_ramp_of(ll_phy.PHY_1M, false), 141)
+    test.assert_eq(rx_ramp_of(ll_phy.PHY_2M, false), 145)
+    test.assert_eq(rx_ramp_of(ll_phy.PHY_CODED, false), 131)
+    test.assert_eq(rx_ramp_of(ll_phy.PHY_CODED, true), 121)
+    test.assert_eq(fast_ramp_of(ll_phy.PHY_1M), 41)
+    test.assert_eq(fast_ramp_of(ll_phy.PHY_2M), 41)
+    test.assert_eq(fast_ramp_of(ll_phy.PHY_CODED), 43)
+
+@test
+fn test_the_longest_ramp_up_of_a_phy_is_the_longer_of_the_two_directions_and_codings()
+    test.assert_eq(ramp_of(ll_phy.PHY_1M, false), 141)
+    test.assert_eq(ramp_of(ll_phy.PHY_2M, false), 145)
+    test.assert_eq(ramp_of(ll_phy.PHY_CODED, false), 132)
+    test.assert_eq(ramp_of(ll_phy.PHY_1M, true), 41)
+    test.assert_eq(ramp_of(ll_phy.PHY_2M, true), 41)
+    test.assert_eq(ramp_of(ll_phy.PHY_CODED, true), 43)
+
+@test
+fn test_the_receiver_chain_delay_follows_the_phy_and_the_coding()
+    test.assert_eq(rx_chain_of(ll_phy.PHY_1M, true), 10)
+    test.assert_eq(rx_chain_of(ll_phy.PHY_2M, true), 5)
+    test.assert_eq(rx_chain_of(ll_phy.PHY_CODED, false), 25)
+    test.assert_eq(rx_chain_of(ll_phy.PHY_CODED, true), 30)
+
+@test
+fn test_the_interframe_register_is_150_on_le_1m_and_le_2m_and_shorter_on_le_coded_by_what_the_air_showed()
+    test.assert_eq(tifs_reg_of(ll_phy.PHY_1M, true, false), 150)
+    test.assert_eq(tifs_reg_of(ll_phy.PHY_2M, false, false), 150)
+    // LE Coded S=8 after S=8: 1 us shorter; S=2 after S=8 and after S=2: the 10 us the S=2 transmitter is late shorter still.
+    test.assert_eq(tifs_reg_of(ll_phy.PHY_CODED, true, false), 149)
+    test.assert_eq(tifs_reg_of(ll_phy.PHY_CODED, false, false), 139)
+    test.assert_eq(tifs_reg_of(ll_phy.PHY_CODED, false, true), 139)
+    test.assert_eq(tifs_reg_of(ll_phy.PHY_CODED, true, true), 149)
+
+@test
+fn test_the_shortcuts_start_the_packet_end_it_and_turn_the_radio_round()
+    test.assert_eq(shorts_of(ll_radio.THEN_REST, false), SHORT_READY_START | SHORT_END_DISABLE)
+    test.assert_eq(shorts_of(ll_radio.THEN_TX, false), 7)
+    test.assert_eq(shorts_of(ll_radio.THEN_RX, false), 11)
+    test.assert_eq(shorts_of(ll_radio.THEN_TX, true), 7 | 16 | 256)
+    test.assert_eq(shorts_of(ll_radio.THEN_RX, true), 11 | 16 | 256)
+
+@test
+fn test_the_channels_are_at_the_frequencies_of_the_specification()
+    test.assert_eq(nrf52_radio.channel_mhz(37), 2402)
+    test.assert_eq(nrf52_radio.channel_mhz(38), 2426)
+    test.assert_eq(nrf52_radio.channel_mhz(39), 2480)
+    test.assert_eq(nrf52_radio.channel_mhz(0), 2404)
+    test.assert_eq(nrf52_radio.channel_mhz(10), 2424)
+    test.assert_eq(nrf52_radio.channel_mhz(11), 2428)
+    test.assert_eq(nrf52_radio.channel_mhz(36), 2478)
+
+@test
+fn test_the_leads_are_the_ramp_ups_of_the_phy_in_force()
+    var air = air_new()
+    air.phy(ll_phy.PHY_1M, true)
+    test.assert_eq(air.tx_lead_us(), 141)
+    test.assert_eq(air.rx_lead_us(), 141 + ll_radio.RX_MARGIN_US)
+    air.phy(ll_phy.PHY_2M, true)
+    test.assert_eq(air.tx_lead_us(), 145)
+    air.phy(ll_phy.PHY_CODED, true)
+    test.assert_eq(air.tx_lead_us(), 122)
+    test.assert_eq(air.rx_lead_us(), 121 + ll_radio.RX_MARGIN_US)
+    air.phy(ll_phy.PHY_CODED, false)
+    test.assert_eq(air.tx_lead_us(), 132)
+    air.ramp(true)
+    test.assert_eq(air.tx_lead_us(), 43)
+    test.assert_eq(air.rx_lead_us(), 43 + ll_radio.RX_MARGIN_US)
+    test.assert_eq(reg(0x650) & 1, 1)
+    air.ramp(false)
+    test.assert_eq(air.tx_lead_us(), 132)
+    test.assert_eq(reg(0x650) & 1, 0)
+
+@test
+fn test_the_radio_reports_its_figures_once()
+    var air = air_new()
+    test.assert(air.has_fast_ramp())
+    test.assert_eq(air.ramp_us(ll_phy.PHY_2M, false), 145)
+    test.assert_eq(air.octet_work_ns(), 6000)
+    test.assert(air.supports_phy(ll_phy.PHY_1M))
+    test.assert(air.supports_phy(ll_phy.PHY_2M))
+    test.assert(air.supports_phy(ll_phy.PHY_CODED))
+    test.assert(not air.supports_phy(0))
+    test.assert(not air.supports_phy(4))
+    let p = ll_radio.profile_of(var air)
+    test.assert(p.known)
+    test.assert(p.fast)
+    test.assert_eq(p.slow_1m, 141)
+    test.assert_eq(p.fast_cod, 43)
+
+@test
+fn test_config_writes_the_packet_layout_for_le_1m_and_brings_the_settings_back()
+    var air = air_new()
+    air.phy(ll_phy.PHY_CODED, false)
+    air.ramp(true)
+    air.config(0x8E89BED6, 0x555555, 37)
+    test.assert_eq(reg(0x510), 3)
+    test.assert_eq(reg(0x514), 8 + 256)
+    test.assert_eq(reg(0x518), 37 | (3 << 16) | (1 << 25))
+    test.assert_eq(reg(0x51C), 0x89BED600)
+    test.assert_eq(reg(0x524), 0x8E)
+    test.assert_eq(reg(0x52C), 0)
+    test.assert_eq(reg(0x530), 1)
+    test.assert_eq(reg(0x534), 3 | (1 << 8))
+    test.assert_eq(reg(0x538), 0x00065B)
+    test.assert_eq(reg(0x53C), 0x555555)
+    test.assert_eq(reg(0x544), 150)
+    test.assert_eq(reg(0x50C), 0)
+    test.assert_eq(reg(0x650), 512)
+    test.assert_eq(air.tx_lead_us(), 141)
+
+@test
+fn test_the_phy_writes_the_mode_the_preamble_and_the_coding_indicator()
+    var air = air_new()
+    air.phy(ll_phy.PHY_2M, true)
+    test.assert_eq(reg(0x510), 4)
+    test.assert_eq(reg(0x514), (8 + 256) | (1 << 24))
+    air.phy(ll_phy.PHY_CODED, true)
+    test.assert_eq(reg(0x510), 5)
+    test.assert_eq(reg(0x514), (8 + 256) | (3 << 24) | (2 << 22) | (3 << 29))
+    air.phy(ll_phy.PHY_CODED, false)
+    test.assert_eq(reg(0x510), 6)
+    air.phy(ll_phy.PHY_1M, true)
+    test.assert_eq(reg(0x510), 3)
+    test.assert_eq(reg(0x514), 8 + 256)
+    test.assert_eq(reg(0x544), 150)
+
+@test
+fn test_the_fix_of_erratum_191_is_set_for_le_coded_and_cleared_for_the_other_phys_on_a_part_that_has_it()
+    hw.mmio_write(FICR_ERRATUM_191_PART, 32, 8)
+    hw.mmio_write(FICR_ERRATUM_191_REV, 32, 3)
+    hw.mmio_write(RADIO_ERRATUM_191, 32, 0)
+    test.assert(has_erratum_191())
+    var air = air_new()
+    air.phy(ll_phy.PHY_CODED, true)
+    test.assert_eq(hw.mmio_read(RADIO_ERRATUM_191, 32), 0x80000000 | (196 << 8))
+    air.phy(ll_phy.PHY_2M, true)
+    test.assert_eq(hw.mmio_read(RADIO_ERRATUM_191, 32) & 0x80000000, 0)
+    air.phy(ll_phy.PHY_CODED, false)
+    air.phy(ll_phy.PHY_1M, true)
+    test.assert_eq(hw.mmio_read(RADIO_ERRATUM_191, 32) & 0x80000000, 0)
+    // A part without the erratum is left alone.
+    hw.mmio_write(FICR_ERRATUM_191_REV, 32, 0)
+    hw.mmio_write(RADIO_ERRATUM_191, 32, 0x12345678)
+    test.assert(not has_erratum_191())
+    air.phy(ll_phy.PHY_CODED, true)
+    air.phy(ll_phy.PHY_2M, true)
+    air.phy(ll_phy.PHY_1M, true)
+    test.assert_eq(hw.mmio_read(RADIO_ERRATUM_191, 32), 0x12345678)
+    hw.mmio_write(FICR_ERRATUM_191_PART, 32, 0)
+
+@test
+fn test_the_channel_sets_the_frequency_and_the_whitening_seed()
+    var air = air_new()
+    air.channel(37)
+    test.assert_eq(reg(0x508), 2)
+    test.assert_eq(reg(0x554), 0x40 | 37)
+    air.channel(39)
+    test.assert_eq(reg(0x508), 80)
+    air.channel(12)
+    test.assert_eq(reg(0x508), 30)
+    test.assert_eq(reg(0x554), 0x40 | 12)
+
+@test
+fn test_whitening_is_a_bit_of_the_second_packet_register()
+    var air = air_new()
+    air.config(0x71764129, 0x123456, 27)
+    air.whitening(false)
+    test.assert_eq(reg(0x518), 27 | (3 << 16))
+    air.whitening(true)
+    test.assert_eq(reg(0x518), 27 | (3 << 16) | (1 << 25))
+
+@test
+fn test_the_power_call_sets_the_register_and_answers_the_level_set()
+    var air = air_new()
+    test.assert_eq(air.power(3), 3)
+    test.assert_eq(reg(0x50C), 3)
+    test.assert_eq(air.power(-10), -8)
+    test.assert_eq(reg(0x50C), 0xF8)
+    test.assert_eq(air.power(-50), -40)
+    test.assert_eq(reg(0x50C), 0xD8)
+
+@test
+fn test_arm_and_disarm_write_the_shortcuts_and_hold_and_release_change_nothing()
+    var air = air_new()
+    air.arm(ll_radio.THEN_TX, true)
+    test.assert_eq(reg(0x200), 7 | 16 | 256)
+    air.arm(ll_radio.THEN_RX, false)
+    test.assert_eq(reg(0x200), 11)
+    air.hold()
+    air.release()
+    test.assert_eq(reg(0x200), 11)
+    air.disarm()
+    test.assert_eq(reg(0x200), 0)
+
+@test
+fn test_the_packet_pointer_is_the_buffer_address_and_the_buffers_are_apart()
+    var air = air_new()
+    air.packet(ll_radio.BUF_RX)
+    test.assert_eq(reg(0x504), buf_addr(ll_radio.BUF_RX) & 0xFFFFFFFF)
+    test.assert_eq(buf_addr(ll_radio.BUF_ANS) - buf_addr(ll_radio.BUF_TX), 2 * 260)
+    test.assert_eq(buf_addr(ll_radio.BUF_TX) & 3, 0)
+
+@test
+fn test_the_start_calls_write_the_tasks_and_halt_takes_the_radio_to_rest()
+    var air = air_new()
+    air.start_tx()
+    test.assert_eq(reg(0x0), 1)
+    air.start_rx()
+    test.assert_eq(reg(0x4), 1)
+    air.arm(ll_radio.THEN_RX, false)
+    set_reg(0x550, 0)
+    air.halt()
+    test.assert_eq(reg(0x200), 0)
+    test.assert_eq(reg(0x10), 1)
+    test.assert(air.wait_disabled())
+    set_reg(0x550, 3)
+    test.assert(not air.wait_disabled())
+    set_reg(0x550, 0)
+
+@test
+fn test_the_clear_calls_forget_the_events_they_name()
+    var air = air_new()
+    set_events(1)
+    air.clear_address()
+    test.assert_eq(reg(0x104), 0)
+    test.assert_eq(reg(0x10C), 1)
+    test.assert(not air.address_seen())
+    set_events(1)
+    air.clear_packet()
+    test.assert_eq(reg(0x104) + reg(0x10C) + reg(0x130) + reg(0x134), 0)
+    test.assert_eq(reg(0x110), 1)
+    set_events(1)
+    air.clear_done()
+    test.assert_eq(reg(0x10C) + reg(0x110) + reg(0x130) + reg(0x134), 0)
+    test.assert_eq(reg(0x104), 1)
+    test.assert(air.address_seen())
+    set_events(1)
+    air.clear_all()
+    test.assert_eq(reg(0x104) + reg(0x10C) + reg(0x110) + reg(0x130) + reg(0x134), 0)
+
+@test
+fn test_the_clock_extends_the_counter_to_64_bits_and_counts_a_wrap()
+    var air = air_new()
+    set_cc(CC_NOW, 32000)
+    test.assert_eq(air.now_us(), 2000)
+    test.assert_eq(air.stamp(), 32000)
+    test.assert_eq(air.stamps_per_us(), 16)
+    set_cc(CC_NOW, 0xF0000000)
+    test.assert_eq(air.now_us(), 0xF0000000 / 16)
+    test.assert_eq(air.wraps, 0)
+    set_cc(CC_NOW, 100)
+    test.assert_eq(air.now_us(), (4294967296 + 100) / 16)
+    test.assert_eq(air.wraps, 1)
+
+@test
+fn test_the_cycle_counter_is_the_cores()
+    var air = air_new()
+    hw.mmio_write(DWT_CYCCNT, 32, 12345)
+    test.assert_eq(air.cycles(), 12345)
+
+@test
+fn test_wait_until_returns_when_the_time_has_come_and_at_its_bound_when_it_has_not()
+    var air = air_new()
+    set_cc(CC_NOW, 16 * 1000)
+    air.wait_until(500)
+    air.wait_until(1000)
+    test.assert_eq(air.now_us(), 1000)
+    air.wait_until(2000)
+    test.assert_eq(air.now_us(), 1000)
+
+@test
+fn test_the_wait_for_an_access_address_ends_with_the_event_or_with_the_time()
+    var air = air_new()
+    set_cc(CC_NOW, 16 * 1000)
+    set_reg(0x104, 0)
+    test.assert(not air.wait_address(500))
+    set_reg(0x104, 1)
+    test.assert(air.wait_address(500))
+    test.assert(air.address_seen())
+    set_reg(0x104, 0)
+
+@test
+fn test_a_received_packet_is_judged_by_its_crc_and_its_signal_strength_is_kept()
+    var air = air_new()
+    set_cc(CC_NOW, 16 * 1000)
+    set_reg(0x10C, 1)
+    set_reg(0x548, 45)
+    set_reg(0x130, 1)
+    set_reg(0x134, 0)
+    test.assert_eq(air.wait_rx(), ll_radio.RX_GOOD)
+    test.assert_eq(air.rssi_dbm(), -45)
+    set_reg(0x130, 0)
+    set_reg(0x134, 1)
+    test.assert_eq(air.wait_rx(), ll_radio.RX_BAD)
+    set_reg(0x134, 0)
+    test.assert_eq(air.wait_rx(), ll_radio.RX_BAD)
+    set_reg(0x10C, 0)
+    test.assert_eq(air.wait_rx(), ll_radio.RX_TIMEOUT)
+
+@test
+fn test_the_wait_for_the_end_of_a_packet_on_air_ends_with_the_event_or_the_bound()
+    var air = air_new()
+    set_cc(CC_NOW, 16 * 1000)
+    set_reg(0x10C, 1)
+    test.assert(air.wait_phyend())
+    set_reg(0x10C, 0)
+    test.assert(not air.wait_phyend())
+
+@test
+fn test_the_mark_of_an_access_address_becomes_a_time_by_the_clock()
+    var air = air_new()
+    set_cc(CC_ADDRESS, 24000)
+    set_cc(CC_NOW, 32000)
+    test.assert_eq(air.address_mark(), 24000)
+    test.assert_eq(air.mark_us(air.address_mark()), 1500)
+    // A mark taken before the counter wrapped.
+    set_cc(CC_NOW, 100)
+    test.assert_eq(air.mark_us(0xFFFFFF00), (4294967296 - 256) / 16)
+
+@test
+fn test_the_radio_reports_the_lag_of_the_access_address_event_by_phy()
+    var air = air_new()
+    air.phy(ll_phy.PHY_1M, true)
+    test.assert_eq(air.rx_stamp_us(), 10)
+    air.phy(ll_phy.PHY_2M, true)
+    test.assert_eq(air.rx_stamp_us(), 5)
+    air.phy(ll_phy.PHY_CODED, false)
+    test.assert_eq(air.rx_stamp_us(), 25)
+    air.phy(ll_phy.PHY_CODED, true)
+    test.assert_eq(air.rx_stamp_us(), 30)
+    test.assert_eq(air.tx_address_us(ll_phy.PHY_1M), ll_phy.aa_end_us(ll_phy.PHY_1M))
+
+@test
+fn test_the_turn_around_is_the_time_between_the_two_captures_less_the_preamble_and_the_address()
+    var air = air_new()
+    air.phy(ll_phy.PHY_1M, true)
+    set_cc(CC_END, 1000)
+    set_cc(CC_ADDRESS, 1000 + (40 + 150) * 16)
+    test.assert_eq(air.turnaround_ns(), 150000)
+    // The counter wrapped between the two.
+    set_cc(CC_END, 0xFFFFFF00)
+    set_cc(CC_ADDRESS, 3040 - 256)
+    test.assert_eq(air.turnaround_ns(), 150000)
+
+@test
+fn test_the_start_up_reads_the_status_of_the_clock_and_gives_up_on_a_crystal_that_does_not_come()
+    hw.mmio_write(CLOCK_HFCLKSTAT, 32, HFCLKSTAT_XTAL_RUNNING)
+    start_crystal()
+    test.assert_eq(hw.mmio_read(CLOCK_TASKS_HFCLKSTART, 32), 1)
+    hw.mmio_write(CLOCK_HFCLKSTAT, 32, 0)
+    start_crystal()
+
+@test
+fn test_the_bring_up_connects_the_end_and_the_address_to_the_timer_and_starts_it()
+    var air = air_new()
+    air_init(var air)
+    test.assert_eq(hw.mmio_read(PPI_BASE + 0x510, 32), RADIO_EVENTS_END)
+    test.assert_eq(hw.mmio_read(PPI_BASE + 0x514, 32), TIMER0_TASKS_CAPTURE_1)
+    test.assert_eq(hw.mmio_read(PPI_BASE + 0x518, 32), RADIO_EVENTS_ADDRESS)
+    test.assert_eq(hw.mmio_read(PPI_BASE + 0x51C, 32), TIMER0_TASKS_CAPTURE_2)
+    test.assert_eq(hw.mmio_read(PPI_BASE + 0x504, 32), 3)
+    test.assert_eq(hw.mmio_read(TIMER0_BASE + 0x508, 32), 3)
+    test.assert_eq(hw.mmio_read(TIMER0_BASE + 0x510, 32), 0)
+    test.assert_eq(hw.mmio_read(TIMER0_BASE + 0x0, 32), 1)
+    test.assert_eq(reg(0x544), 150)
+
+@test
+fn test_octets_move_between_a_buffer_and_a_pdu_and_the_buffers_do_not_overlap()
+    var air = air_new()
+    air.set_octet(ll_radio.BUF_CUR, 0, 0x10)
+    air.set_octet(ll_radio.BUF_CUR, 1, 0x11)
+    air.set_octet(ll_radio.BUF_CUR, 2, 0x12)
+    air.set_octet(ll_radio.BUF_NXT, 0, 0x99)
+    test.assert_eq(air.octet(ll_radio.BUF_CUR, 1), 0x11)
+    test.assert_eq(air.octet(ll_radio.BUF_NXT, 0), 0x99)
+    var r = ll_pdu.pdu_new()
+    air.read(ll_radio.BUF_CUR, var r, 0, 3)
+    test.assert_eq(r.b[0] as Int, 0x10)
+    test.assert_eq(r.b[2] as Int, 0x12)

@@ -1,0 +1,11 @@
+# The family runtime of the Arm MPS2 AN386 machine QEMU emulates, the
+# board mps2-an386 (alias nrf52-qemu).  The board's manifest names this
+# directory with `[bsp] runtime`.
+#
+# runtime_contract is the version of the family-runtime contract these
+# files were written for (docs/embedded/runtime-contract.md); a
+# toolchain that speaks another version refuses them.  processor is the
+# processor table's name for the core, and must be the board's.
+[runtime]
+runtime_contract = 1
+processor        = "cortex_m4"

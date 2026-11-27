@@ -1,0 +1,66 @@
+[package]
+name        = "bsp-nrf54lm20-dk"
+version     = "0.1.0"
+# hand-edit description begin: what the board is
+description = "Board-support package for the Nordic nRF54LM20 DK (PCA10184), application core: the chip's registers and interrupt lines imported from Nordic's SVD file, with the memory map, clock and pins written by hand, and the hooks embedded-hal-nv's traits forward to."
+# hand-edit description end
+
+# The chip is the package named by `chip`, found in `chips/` beside this
+# directory: its peripherals, interrupt lines, memory map and hooks, and the
+# manifest keys that are the silicon's.  A key this table lacks is read from the
+# chip's [chip] table (docs/manifest.md).
+[board]
+bsp_contract  = 1
+chip          = "nrf54lm20a"
+# The reserved region of the RRAM, its first byte and its length: the
+# only bytes the block device (`hal.block`) may write.  The top 32 KB of
+# the application core's 2036 KB, above the program, which the build
+# stops below it: the memory map of the chip's whole RRAM is carved by
+# this key, so the board writes none.  The board carries no bootloader
+# and no other data in the RRAM.
+block_region  = [0x1F5000, 0x8000]
+# VCOM0, the J-Link's first virtual COM port: UARTE30 on P0.06 to P0.09.
+uart_pin_txd  = 6
+uart_pin_rxd  = 7
+uart_pin_rts  = 8
+uart_pin_cts  = 9
+aliases       = ["nrf54lm20", "nrf54lm20dk"]
+# The on-board J-Link's USB VID:PID, which `novo flash` looks for among
+# the attached probes.
+probe         = ["1366:1068"]
+# The DC/DC converter is this board's regulator when a manifest's `[power]`
+# table has no `dcdc` key: the Controller on this board took 29 of 29
+# CONNECT_INDs on the converter and kept T_IFS inside 150 +/- 2 us on LE
+# 1M, LE 2M and LE Coded (Ellisys analyzer, 2026-11-22), and its current
+# between radio events fell from 7.150 mA to 2.837 mA
+# (docs/embedded/power.md).  A board built on these files without the
+# converter's inductor sets `dcdc = false` in its manifest, or removes this
+# key.  The runtime says it has a converter with `power_dcdc = true`.
+power_dcdc_default = true
+
+# The RRAM's regions by role, each its first byte and its length
+# (docs/manifest.md, The [flash] table; docs/embedded/bootloader.md).
+# The RRAM is 2,084,864 bytes, 4,072 blocks of 512 bytes; the controller
+# writes a block in place, and the driver's erase writes 0xFF into it
+# (nRF54LM20A Product Specification, RRAMC), so every block is an erase
+# unit.  An image built with `--role bootloader` runs from the first
+# 64 KB; one built with `--role application` runs from slot_a, after its
+# image header.  The header is 2 KB, the alignment the chip's vector
+# table of some 300 lines asks of the address after it, so slot_a starts on
+# a 2 KB boundary.  status holds the swap's progress record: 12 bytes for
+# each of the 896 blocks of a slot and a 32-byte header is 10,784 bytes,
+# and the region is 24 blocks so that slot_a starts there.  slot_a and
+# slot_b are 448 KB each, 896 blocks, which holds the 357,452-byte
+# Auracast image of noble-examples and the service of a firmware update
+# beside it; swap is one block, what the swap moves each block through.
+# data is the block_region above, the top 32 KB, which novofs mounts.  An
+# image built without a role starts at the flash's first byte and replaces
+# the bootloader.
+[flash]
+bootloader  = [0x000000, 0x10000]
+status      = [0x010000, 0x3000]
+slot_a      = [0x013000, 0x70000]
+slot_b      = [0x083000, 0x70000]
+swap        = [0x0F3000, 0x200]
+data        = [0x1F5000, 0x8000]
+signing     = "optional"

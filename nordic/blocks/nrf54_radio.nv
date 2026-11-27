@@ -1,0 +1,298 @@
+// nrf54_radio — the 2.4 GHz RADIO of Nordic's nRF54L chips, configured
+// for Bluetooth LE 1 Mbps.
+//
+// The register layer for the RADIO peripheral (nRF54LM20A Product
+// Specification, RADIO) and the first operations over it: the packet,
+// address, CRC and whitening set-up of the LE 1M PHY, the channel, the
+// power, and the task and event wiring over DPPI.  A radio event runs
+// through these states: TXEN (or RXEN) ramps the transmitter (or
+// receiver) up, READY says it has, START begins the packet, the
+// ADDRESS event is the last bit of the access address, END the last bit
+// of the CRC, and DISABLED the return to rest.  With SHORTS READY_START
+// the START task follows READY without the CPU, and with PHYEND_DISABLE
+// the radio stops after the packet.
+//
+// Packet in RAM.  PACKETPTR holds the address of the packet's S0,
+// LENGTH, S1 and PAYLOAD fields, which are the bytes the radio sends
+// or fills (Figure 92 of the Product Specification).  The legacy
+// advertising PDU maps onto S0 (the header's first byte: PDU type,
+// RxAdd, TxAdd, ChSel), LENGTH (the header's second byte) and the
+// payload; the data-channel header's first byte is S0 too and its
+// NESN, SN and MD bits ride in it.  The configuration below has S0 one
+// byte, LENGTH eight bits and S1 zero bits, so a PDU in RAM is its
+// header followed by its payload, and the radio adds the access
+// address, the preamble and the CRC.
+//
+// Access address, CRC and whitening.  The radio sends the access address
+// least-significant byte first, three bytes of base address (BASE0, held
+// in its top three bytes because BALEN = 3) and then the prefix byte
+// (PREFIX0.AP0).  The advertising access address 0x8E89BED6 goes on air
+// as D6 BE 89 8E, so BASE0 is 0x89BED600 and the prefix is 0x8E.  The
+// CRC is 24 bits with polynomial 0x00065B, skipping the address, seeded
+// from CRCINIT (0x555555 for advertising).  The whitening shift
+// register is seeded with 0x40 plus the channel index, and its
+// polynomial is the reset value 0x89, which is the Bluetooth one.
+//
+// Frequency.  FREQUENCY holds the offset in MHz from 2400 (MAP = 0):
+// advertising channels 37, 38 and 39 are 2402, 2426 and 2480 MHz, data
+// channel n is 2404 + 2n MHz for n = 0 to 10 and 2406 + 2n MHz for n =
+// 11 to 36.  FREQUENCY and TXPOWER are double-buffered and take effect
+// at the next TXEN, RXEN or PLLEN task.
+//
+// Errata of Revision 1 that constrain this layer:
+//
+//   - erratum 20 (the payload is not transmitted when the CPU and the
+//     MCU-domain peripherals sleep as the radio starts): POWER's
+//     constant-latency task runs before TXEN or RXEN, and its
+//     low-power task after the radio is disabled.  `begin` and
+//     `end` are those two writes;
+//   - erratum 49 (the first bits of the payload are wrong when S1LEN is
+//     4 or less and S1INCL is 1, at 1, 2 and 4 Mbps with the MCU power
+//     domain powered down): this configuration keeps S1INCL at 0
+//     (Automatic) with S1LEN 0, which is not the condition.  A
+//     data-channel configuration that includes S1 in RAM must apply the
+//     workaround: write 1 to 0x5008C58C, or hold constant latency;
+//   - the 32 MHz crystal must be running and tuned (CLOCK
+//     XOTUNED) before the radio is used.
+//
+// The ramp-up mode.  TIMING.RU = Fast (1, the reset value) brings the
+// transmitter from TXEN to the carrier in about 40 us at 1 Mbps, and
+// Legacy (0) in about 130 to 140 us (Product Specification, Radio
+// states; the constants Nordic's Zephyr Link Layer carries for this
+// part are 40.9 us and 140.9 us for TXEN to the first bit).
+//
+// The interframe space.  TIFS (microseconds) makes the radio itself start the
+// next packet after the end of one: with the shortcuts READY_START,
+// PHYEND_DISABLE and DISABLED_TXEN (or DISABLED_RXEN) set, the radio delays
+// the TXEN (or RXEN) that follows the DISABLED event so that the first bit of
+// the next packet leaves TIFS after the PHYEND event of the last.  The Product
+// Specification qualifies this for the Legacy ramp-up (TIMING.RU = 0).  The
+// SHORTS and TIFS registers are not double-buffered and may change until the
+// last bit of the packet before is on air; PACKETPTR is double-buffered, so the
+// buffer of the next packet can be set while the last is on air.  PHYEND is
+// raised by the receiver after the last bit by its chain delay (Zephyr's
+// constant for this part is 9.4 us at 1M), so the interframe space on air is a
+// little shorter than TIFS; `orbit/ble/nrf54/ll_nrf54.nv` writes the TIFS that
+// puts it at 150 us as an independent receiver measures it.
+
+pub peripheral type Nrf54Radio
+    register TASKS_TXEN at 0x0 : u32
+    register TASKS_RXEN at 0x4 : u32
+    register TASKS_START at 0x8 : u32
+    register TASKS_STOP at 0xC : u32
+    register TASKS_DISABLE at 0x10 : u32
+    register TASKS_RSSISTART at 0x14 : u32
+    register TASKS_BCSTART at 0x18 : u32
+    register TASKS_BCSTOP at 0x1C : u32
+    register TASKS_SOFTRESET at 0xA4 : u32
+    register SUBSCRIBE_TXEN at 0x100 : u32
+    register SUBSCRIBE_RXEN at 0x104 : u32
+    register SUBSCRIBE_START at 0x108 : u32
+    register SUBSCRIBE_DISABLE at 0x110 : u32
+    register EVENTS_READY at 0x200 : u32
+    register EVENTS_TXREADY at 0x204 : u32
+    register EVENTS_RXREADY at 0x208 : u32
+    register EVENTS_ADDRESS at 0x20C : u32
+    register EVENTS_PAYLOAD at 0x214 : u32
+    register EVENTS_END at 0x218 : u32
+    register EVENTS_PHYEND at 0x21C : u32
+    register EVENTS_DISABLED at 0x220 : u32
+    register EVENTS_CRCOK at 0x22C : u32
+    register EVENTS_CRCERROR at 0x230 : u32
+    register EVENTS_BCMATCH at 0x238 : u32
+    register PUBLISH_READY at 0x300 : u32
+    register PUBLISH_TXREADY at 0x304 : u32
+    register PUBLISH_RXREADY at 0x308 : u32
+    register PUBLISH_ADDRESS at 0x30C : u32
+    register PUBLISH_PAYLOAD at 0x314 : u32
+    register PUBLISH_END at 0x318 : u32
+    register PUBLISH_PHYEND at 0x31C : u32
+    register SHORTS at 0x400 : u32
+    register INTENSET00 at 0x488 : u32
+    register INTENCLR00 at 0x490 : u32
+    register MODE at 0x500 : u32
+    register STATE at 0x520 : u32
+    register DATAWHITE at 0x540 : u32
+    register TIMING at 0x704 : u32
+    register FREQUENCY at 0x708 : u32
+    register TXPOWER at 0x710 : u32
+    register TIFS at 0x714 : u32
+    register RSSISAMPLE at 0x718 : u32
+    register CRCSTATUS at 0xE0C : u32
+    register RXMATCH at 0xE10 : u32
+    register RXCRC at 0xE14 : u32
+    register PDUSTAT at 0xE1C : u32
+    register PCNF0 at 0xE20 : u32
+    register PCNF1 at 0xE28 : u32
+    register BASE0 at 0xE2C : u32
+    register PREFIX0 at 0xE34 : u32
+    register TXADDRESS at 0xE3C : u32
+    register RXADDRESSES at 0xE40 : u32
+    register CRCCNF at 0xE44 : u32
+    register CRCPOLY at 0xE48 : u32
+    register CRCINIT at 0xE4C : u32
+    register BCC at 0xE94 : u32
+    register PACKETPTR at 0xED0 : u32
+
+// The radio's state register, STATE.
+pub const RADIO_DISABLED = 0
+pub const RADIO_RX_IDLE = 2
+pub const RADIO_RX = 3
+pub const RADIO_TX_IDLE = 10
+pub const RADIO_TX = 11
+
+// SHORTS bits: READY starts the packet; PHYEND (the end of the packet
+// on air, with the delay PHYENDTXDELAY adds) disables the radio.
+pub const SHORT_READY_START = 1
+pub const SHORT_PHYEND_DISABLE = 524288
+
+// The shortcuts of the interframe spacing and the measurements: DISABLED
+// starts the transmitter or the receiver after TIFS microseconds, and the
+// address event starts the received signal strength sample (bits 2, 3 and 4 of
+// SHORTS).
+pub const SHORT_DISABLED_TXEN = 4
+pub const SHORT_DISABLED_RXEN = 8
+pub const SHORT_ADDRESS_RSSISTART = 16
+
+// INTEN bits of the radio's interrupt group 0.
+pub const INT_ADDRESS = 8
+pub const INT_END = 64
+pub const INT_DISABLED = 256
+
+// The advertising channels' access address and CRC seed.
+pub const ADV_ACCESS_ADDRESS = 0x8E89BED6
+pub const ADV_CRC_INIT = 0x555555
+
+// POWER (global alias): the constant-latency and low-power tasks of
+// erratum 20 and the status that says which is in force.
+let POWER_TASKS_CONSTLAT = 0x5010E030
+let POWER_TASKS_LOWPWR = 0x5010E034
+
+// The radio and its PHY-independent set-up for Bluetooth LE.
+pub @value
+struct Nrf54RadioBle
+    radio: Nrf54Radio
+
+impl Nrf54RadioBle
+    // Sets the radio up for the LE 1M PHY: the mode, the packet layout
+    // (S0 one byte, LENGTH eight bits, no S1, a payload of at most
+    // `maxlen` bytes, little-endian, whitened), the access address
+    // `aa` as logical address 0 for transmit and receive, the CRC (24
+    // bits, polynomial 0x00065B, seed `crc_init`, address skipped), the
+    // fast ramp-up and 0 dBm.  The radio is disabled when this runs.
+    @no_alloc
+    fn configure_1m(self, aa: Int, crc_init: Int, maxlen: Int) [hw]
+        self.radio.mode_write(3)
+        self.radio.timing_write(1)
+        self.radio.txpower_write(0x18)
+        // LFLEN 8, S0LEN 1, S1LEN 0, S1INCL Automatic, PLEN 8-bit.
+        self.radio.pcnf0_write(8 | int.shl(1, 8))
+        // MAXLEN, STATLEN 0, BALEN 3, little-endian, WHITEEN, S0 whitened.
+        self.radio.pcnf1_write(maxlen | int.shl(3, 16) | int.shl(1, 25))
+        self.radio.base0_write(int.shl(aa & 0xFFFFFF, 8))
+        self.radio.prefix0_write(int.shr_logical(aa, 24) & 0xFF)
+        self.radio.txaddress_write(0)
+        self.radio.rxaddresses_write(1)
+        // LEN 3 bytes, SKIPADDR = Skip.
+        self.radio.crccnf_write(3 | int.shl(1, 8))
+        self.radio.crcpoly_write(0x00065B)
+        self.radio.crcinit_write(crc_init)
+
+    // Selects the Bluetooth LE channel `ch` (0 to 39, where 37 to 39 are
+    // the advertising channels, as the Link Layer numbers them): the
+    // frequency and the whitening seed.  Takes effect at the next TXEN
+    // or RXEN.
+    @no_alloc
+    fn set_channel(self, ch: Int) [hw]
+        self.radio.frequency_write(channel_mhz(ch) - 2400)
+        self.radio.datawhite_write(0x00890040 | ch)
+
+    // Points the radio at the packet in RAM at `addr`.
+    @no_alloc
+    fn set_packet(self, addr: Int) [hw]
+        self.radio.packetptr_write(addr)
+
+    // The writes that come before a transmit or receive (erratum 20):
+    // constant latency, so the MCU domain stays clocked for the packet.
+    @no_alloc
+    fn begin(self) [hw]
+        hw.mmio_write(POWER_TASKS_CONSTLAT, 32, 1)
+
+    // The write that follows the DISABLED event of a transmit or receive
+    // (erratum 20): back to low-power latency.
+    @no_alloc
+    fn end(self) [hw]
+        hw.mmio_write(POWER_TASKS_LOWPWR, 32, 1)
+
+    // Clears every event the driver reads.
+    @no_alloc
+    fn clear_events(self) [hw]
+        self.radio.events_ready_write(0)
+        self.radio.events_txready_write(0)
+        self.radio.events_rxready_write(0)
+        self.radio.events_address_write(0)
+        self.radio.events_payload_write(0)
+        self.radio.events_end_write(0)
+        self.radio.events_phyend_write(0)
+        self.radio.events_disabled_write(0)
+        self.radio.events_crcok_write(0)
+        self.radio.events_crcerror_write(0)
+
+    // Starts a transmit now: TXEN, and the packet follows READY.
+    @no_alloc
+    fn transmit(self) [hw]
+        self.clear_events()
+        self.radio.shorts_write(SHORT_READY_START | SHORT_PHYEND_DISABLE)
+        self.radio.tasks_txen_write(1)
+
+    // Starts a receive now: RXEN, and the receiver listens from READY.
+    @no_alloc
+    fn receive(self) [hw]
+        self.clear_events()
+        self.radio.shorts_write(SHORT_READY_START | SHORT_PHYEND_DISABLE)
+        self.radio.tasks_rxen_write(1)
+
+    // Waits until the radio has returned to rest, then clears the
+    // shortcuts.  The bound keeps a packet that never comes from holding
+    // the caller: after a few seconds at 64 MHz the radio is told
+    // to disable.  Answers whether DISABLED was reached without it.
+    @no_alloc
+    fn wait_disabled(self) -> Bool [hw]
+        var spins = 0
+        while self.radio.events_disabled_read() == 0 and spins < 20000000
+            spins = spins + 1
+        let done = self.radio.events_disabled_read() != 0
+        if not done
+            self.radio.tasks_disable_write(1)
+            var guard = 0
+            while self.radio.events_disabled_read() == 0 and guard < 2000000
+                guard = guard + 1
+        self.radio.shorts_write(0)
+        done
+
+    // Whether the last received packet's CRC matched.
+    @no_alloc
+    fn crc_ok(self) -> Bool [hw]
+        (self.radio.crcstatus_read() & 1) != 0
+
+// The channel's centre frequency in MHz.
+@no_alloc
+pub fn channel_mhz(ch: Int) -> Int
+    if ch == 37
+        return 2402
+    if ch == 38
+        return 2426
+    if ch == 39
+        return 2480
+    if ch <= 10
+        return 2404 + 2 * ch
+    2406 + 2 * ch
+
+// The NVIC's enable and priority for interrupt line `irq`: ISER[n]
+// holds lines 32 n to 32 n + 31 and the priority is one byte a line,
+// the top three bits of it (0 the highest).  The line runs at
+// `priority`.
+@no_alloc
+pub fn nvic_enable_line(irq: Int, priority: Int) [hw]
+    hw.mmio_write(0xE000E400 + irq, 8, priority & 0xE0)
+    hw.mmio_write(0xE000E100 + 4 * int.shr_logical(irq, 5), 32, int.shl(1, irq & 31))

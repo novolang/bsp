@@ -1,0 +1,272 @@
+// nrf53_nvmc — the application core's flash as a block device, through
+// the NVMC of Nordic's nRF5340.
+//
+// The driver is written from the nRF5340 Product Specification v1.5,
+// the application core's NVMC chapter (NVMC — Non-volatile memory
+// controller), after reading Nordic's nrfx_nvmc.  It has the shape of
+// nrf_nvmc.nv, the nRF52's and nRF51's driver, which it cannot share:
+// the nRF5340's controller has no ERASEPAGE register, it paces word
+// writes with READYNEXT, and it sits at another address.
+//
+// The flash.  1 MB of flash at 0x0, which erases a page at a time, 4096
+// bytes, to 0xFF in every byte, and programs a 32-bit word at a time,
+// which can only clear bits; a word may be programmed twice between two
+// erases of its page (nWRITE).  The FICR gives the page size and the
+// number of pages, INFO.CODEPAGESIZE and INFO.CODESIZE.  The
+// controller's registers the driver uses:
+//
+//   - READY (+0x400): 1 when the controller is idle;
+//   - READYNEXT (+0x408): 1 when it takes the next word's write;
+//   - CONFIG (+0x504): WEN, 0 read-only, 1 write enabled, 2 erase
+//     enabled (4, partial erase, the driver does not use).
+//
+// A page is erased by writing 0xFFFFFFFF to its first word with CONFIG
+// set to erase enabled.  An erase holds the CPU up to 87.5 ms and a
+// word's write up to 43 µs, and the controller has no interrupt line,
+// so every operation here is finished when the method returns.
+//
+// The secure and the non-secure window.  The controller is at
+// 0x50039000 for secure code (NVMC_S) and at 0x40039000 for non-secure
+// code (NVMC_NS).  Secure code configures it through CONFIG; non-secure
+// code has CONFIGNS (+0x584) instead, with the same three values, and
+// the SPU blocks its writes to a page the SPU marks secure.  The
+// nRF5340-DK's application core runs in the Secure state, so the board
+// builds the driver on NVMC_S and the driver writes CONFIG.  A
+// non-secure image would need CONFIGNS and pages the SPU grants it,
+// which this driver does not serve.
+//
+// The two rules of a flash, which every flash driver of the catalogue
+// keeps:
+//
+//   - a write only clears bits.  `write` refuses, with
+//     FLASH_SETS_BITS and before it programs any word, bytes that would
+//     turn a bit the flash holds at 0 back into 1; only an erase sets
+//     bits.  A word that already holds the bytes asked for is not
+//     programmed again, so it does not spend one of its two programs;
+//   - an erase is whole-sector.  `erase` takes the first address of a
+//     page and clears that page, all of it.
+//
+// The reserved region.  The board's manifest names the bytes a block
+// device may touch, `block_region` under `[bsp]`, a run of whole pages
+// its memory map keeps out of the program's flash, and the board builds
+// the driver on it.  `erase` and `write` refuse an address outside it
+// with FLASH_OUTSIDE_REGION.  A region that does not start on a page,
+// or reaches past the flash, holds nothing: every address is outside it
+// and the device reports no blocks.
+//
+// The blocks.  A block is the first 512 bytes of one page of the
+// region; block n is the region's page n.
+//
+// The guards, from nrfx_nvmc on the nRF5340: CONFIG changes only with
+// READY set, and is in force once READY reads 1 again; an erase waits
+// for READY, a word's write for READYNEXT, and the last word of a write
+// for READY before CONFIG goes back to read-only; CONFIG is read-only
+// after each erase and write.  The driver never writes ERASEALL, the
+// partial-erase configuration or the UICR, and the words of a write are
+// read back, a word that differs failing the write with FLASH_FAILED.
+//
+// `Nrf53Nvmc` holds the controller and the region and implements
+// embedded-hal-nv's `BlockDevice`: a block moves through a
+// `Vec[u8; 512]` the caller owns, so no method allocates.  It keeps no
+// state, so its methods carry `[hw]` only.
+
+use embedded_hal
+
+pub peripheral type Nrf53NvmcRegs
+    register READY at 0x400 : u32
+    register READYNEXT at 0x408 : u32
+    register CONFIG at 0x504 : u32
+
+// What `erase` and `write` answer, by name.  Every flash driver of the
+// catalogue answers with these names and values.
+pub const FLASH_OK = 0
+// An address, or a byte of the write, outside the reserved region.
+pub const FLASH_OUTSIDE_REGION = 1
+// An erase not at a page's first address, or a write whose address or
+// length is not a whole number of words.
+pub const FLASH_MISALIGNED = 2
+// A write that would turn a bit the flash holds at 0 back into 1.
+pub const FLASH_SETS_BITS = 3
+// The bytes do not read back as written.
+pub const FLASH_FAILED = 5
+
+// The FICR's page size and number of pages, INFO.CODEPAGESIZE and
+// INFO.CODESIZE, through the FICR's secure address, 0x00FF0000.
+let FICR_CODEPAGESIZE = 0x00FF0220
+let FICR_CODESIZE = 0x00FF0224
+
+// CONFIG's values.
+let NVMC_READ_ONLY = 0
+let NVMC_WRITE = 1
+let NVMC_ERASE = 2
+
+// The bytes of a block, and of a word, the unit a write programs.
+let BLOCK_BYTES = 512
+let WORD_BYTES = 4
+
+// The block device on the flash region from `base`, `size` bytes long.
+pub @value
+struct Nrf53Nvmc
+    nvmc: Nrf53NvmcRegs
+    base: Int
+    size: Int
+
+impl BlockDevice for Nrf53Nvmc
+    // 512 when the region holds a block, 0 when it holds none.
+    @no_alloc
+    fn block_size(self) -> Int [hw]
+        if self.block_count() > 0 then BLOCK_BYTES else 0
+
+    // One block per page of the region; none when the region is not
+    // page-aligned or reaches past the flash.
+    @no_alloc
+    fn block_count(self) -> Int [hw]
+        let page = self.erase_size()
+        let flash = page * hw.mmio_read(FICR_CODESIZE, 32)
+        if page < BLOCK_BYTES or self.base % page != 0 or self.base + self.size > flash
+            return 0
+        self.size / page
+
+    // Replaces `dst`'s bytes with block `block`'s 512; false, with `dst`
+    // empty, for a block the device does not have.
+    @no_alloc
+    fn read_block(self, block: Int, var dst: Vec[u8; 512]) -> Bool [hw]
+        dst.clear()
+        let page = self.page_of(block)
+        if page < 0
+            return false
+        for i in 0..BLOCK_BYTES
+            let _ = dst.push(hw.mem_read8(page + i) as u8)
+        true
+
+    // Erases block `block`'s page and programs `src`'s bytes into it; a
+    // byte past `src`'s length reads 0xFF, as an erased byte does.
+    // False for a block the device does not have, and for a block that
+    // does not read back as written.
+    @no_alloc
+    fn write_block(self, block: Int, var src: Vec[u8; 512]) -> Bool [hw]
+        let page = self.page_of(block)
+        if page < 0
+            return false
+        let _ = self.erase(page)
+        self.program(page, var src, (src.len() + WORD_BYTES - 1) / WORD_BYTES) == FLASH_OK
+
+    // Erases block `block`'s page, so every byte of the block reads
+    // 0xFF; false for a block the device does not have.
+    @no_alloc
+    fn erase_block(self, block: Int) -> Bool [hw]
+        let page = self.page_of(block)
+        if page < 0
+            return false
+        self.erase(page) == FLASH_OK
+
+impl Nrf53Nvmc
+    // The bytes an erase clears: a page, 4096, from the FICR.
+    @no_alloc
+    fn erase_size(self) -> Int [hw]
+        hw.mmio_read(FICR_CODEPAGESIZE, 32)
+
+    // The bytes a write programs at a time: a 32-bit word.
+    @no_alloc
+    fn write_size(self) -> Int
+        WORD_BYTES
+
+    // Erases the page whose first address is `addr`, so every byte of
+    // it reads 0xFF.  FLASH_OUTSIDE_REGION for a page outside the
+    // reserved region, FLASH_MISALIGNED for an address that is not a
+    // page's first.
+    @no_alloc
+    fn erase(self, addr: Int) -> Int [hw]
+        if not self.holds(addr, 1)
+            return FLASH_OUTSIDE_REGION
+        if (addr - self.base) % self.erase_size() != 0
+            return FLASH_MISALIGNED
+        self.set_mode(NVMC_ERASE)
+        hw.mmio_write(addr, 32, 0xFFFFFFFF)
+        hw.dmb()
+        self.wait_ready()
+        self.set_mode(NVMC_READ_ONLY)
+        FLASH_OK
+
+    // Programs `src`'s bytes from `addr`, a word at a time.
+    // FLASH_OUTSIDE_REGION when a byte would land outside the reserved
+    // region, FLASH_MISALIGNED when `addr` or the length is not a whole
+    // number of words, FLASH_SETS_BITS when a byte would set a bit the
+    // flash holds at 0 (nothing is programmed then), FLASH_FAILED when
+    // a word does not read back.
+    @no_alloc
+    fn write(self, addr: Int, var src: Vec[u8; 512]) -> Int [hw]
+        let n = src.len()
+        if not self.holds(addr, n)
+            return FLASH_OUTSIDE_REGION
+        if addr % WORD_BYTES != 0 or n % WORD_BYTES != 0
+            return FLASH_MISALIGNED
+        self.program(addr, var src, n / WORD_BYTES)
+
+    // Programs `words` words from `addr`, word w being `src`'s bytes 4w
+    // to 4w + 3 and 0xFF past its length, after checking that none sets
+    // a bit; the address is inside the region and word-aligned.
+    @no_alloc
+    fn program(self, addr: Int, var src: Vec[u8; 512], words: Int) -> Int [hw]
+        for w in 0..words
+            let held = hw.mmio_read(addr + 4 * w, 32)
+            if (word_of(var src, w) & (held ^ 0xFFFFFFFF)) != 0
+                return FLASH_SETS_BITS
+        self.set_mode(NVMC_WRITE)
+        for w in 0..words
+            let word = word_of(var src, w)
+            if hw.mmio_read(addr + 4 * w, 32) != word
+                self.wait_ready_next()
+                hw.mmio_write(addr + 4 * w, 32, word)
+                hw.dmb()
+        self.set_mode(NVMC_READ_ONLY)
+        for w in 0..words
+            if hw.mmio_read(addr + 4 * w, 32) != word_of(var src, w)
+                // cov: skip — runs only when the flash fails to take a word, which a healthy chip's flash never does
+                return FLASH_FAILED
+        FLASH_OK
+
+    // Whether the `n` bytes from `addr` are inside the reserved region,
+    // and the region is one the flash holds.
+    @no_alloc
+    fn holds(self, addr: Int, n: Int) -> Bool [hw]
+        self.block_count() > 0 and addr >= self.base and addr + n <= self.base + self.size
+
+    // The address of block `block`'s page, or -1 for a block the device
+    // does not have.
+    @no_alloc
+    fn page_of(self, block: Int) -> Int [hw]
+        if block < 0 or block >= self.block_count()
+            return -1
+        self.base + block * self.erase_size()
+
+    @no_alloc
+    fn wait_ready(self) [hw]
+        while true
+            if (self.nvmc.ready_read() & 1) != 0
+                break
+
+    @no_alloc
+    fn wait_ready_next(self) [hw]
+        while true
+            if (self.nvmc.readynext_read() & 1) != 0
+                break
+
+    // CONFIG changes only with the controller idle, and the change is in
+    // force once READY reads 1 again.
+    @no_alloc
+    fn set_mode(self, mode: Int) [hw]
+        self.wait_ready()
+        self.nvmc.config_write(mode)
+        self.wait_ready()
+
+// Word `w` of `src`, its bytes in little-endian order, a byte past
+// `src`'s length reading 0xFF.
+@no_alloc
+fn word_of(var src: Vec[u8; 512], w: Int) -> Int
+    var word = 0
+    for b in 0..4
+        let i = 4 * w + b
+        let byte = if i < src.len() then src[i] as Int else 0xFF
+        word = word | (byte << (8 * b))
+    word

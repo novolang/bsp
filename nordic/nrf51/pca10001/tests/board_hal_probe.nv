@@ -1,0 +1,228 @@
+// board_hal_probe — calls every method of the embedded-hal-nv handles
+// on this board, through the traits, and prints one line per result
+// for tests/run.sh to check.
+//
+// Built with `--hci-uart=physical`: the UART methods then drive UART0,
+// which the kit routes to the J-Link's virtual COM port, and the lines
+// below go to RTT.  The receive arm completes from UART0's interrupt
+// when a byte arrives; run.sh sends it through the COM port.
+
+use core.rt
+use embedded_hal
+
+// The GPIO port's OUT register: the level each output pin is driven
+// to.  An output pin's input buffer is disconnected, so the IN register
+// that `get` reads says nothing about it; this does.
+const GPIO_OUT = 0x50000504
+
+// A label and a number, written without building a string: an
+// interpolated string allocates, which the embedded tier refuses.
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+
+fn flag(b: Bool) -> Int
+    if b
+        return 1
+    return 0
+
+fn or_none(o: ?Int) -> Int
+    match o
+        Some(v) => v
+        None => -1
+
+fn driven(pin: Int) -> Int [hw]
+    int.shr_logical(hw.mem_read32(GPIO_OUT), pin) & 1
+
+fn sync_part() [hw]
+    let gpio = BoardGpio { id: 0 }
+    let uart = BoardUart { id: 0 }
+    let timer = BoardTimer { id: 0 }
+
+    // Both of the UART's rates: 1 Mbaud, the HCI link's, then 115200,
+    // at which the rest runs.
+    uart.init(1000000)
+    uart.init(115200)
+    uart.write_byte(111)   // 'o'
+    // UartTx.write_bytes, the trait's body over write_byte: 'k', then a
+    // newline.  The list is built on the heap, which the embedded tier
+    // admits in a `system` block.
+    system
+        uart.write_bytes([107 as u8, 10 as u8])
+
+    // A pin the chip lacks: P1.10, numbered 42, is on a port the nRF51
+    // does not have, so the driver leaves the port alone and reads 0.
+    let out_before = hw.mem_read32(GPIO_OUT)
+    gpio.mode(42, 1)
+    gpio.set(42, 1)
+    gpio.toggle(42)
+    line("absent pin reads=", gpio.get(42))
+    line("absent pin left the port alone=", flag(hw.mem_read32(GPIO_OUT) == out_before))
+
+    let led = bsp.board.led1()
+    gpio.mode(led, 1)
+    gpio.set(led, 1)
+    line("driven after set 1=", driven(led))
+    gpio.set(led, 0)
+    line("driven after set 0=", driven(led))
+    gpio.toggle(led)
+    line("driven after toggle=", driven(led))
+    gpio.toggle(led)
+    line("driven after second toggle=", driven(led))
+
+    // Button 0 connects its pin to ground when pressed and leaves it
+    // floating otherwise, so the pull decides what an idle button reads.
+    let button = bsp.board.button1()
+    gpio.mode(button, 2)
+    timer.delay_us(100)
+    line("button with pull-up=", gpio.get(button))
+    gpio.mode(button, 3)
+    timer.delay_us(100)
+    line("button with pull-down=", gpio.get(button))
+    // A plain input floats on an idle button, so what it reads is not
+    // checked; the mode is set.
+    gpio.mode(button, 0)
+    hal.uart.write("button as a plain input\n")
+
+    let ms0 = timer.ticks_ms()
+    let us0 = timer.ticks_us()
+    timer.delay_ms(20)
+    timer.delay_us(5000)
+    let ms1 = timer.ticks_ms()
+    let us1 = timer.ticks_us()
+    line("delay ms elapsed=", ms1 - ms0)
+    line("delay us elapsed=", us1 - us0)
+
+    // Two seconds by the board's delay, for run.sh to hold against the
+    // host's clock: the lines arrive over RTT stamped with the time the
+    // host read them.
+    hal.uart.write("wall start\n")
+    timer.delay_ms(2000)
+    hal.uart.write("wall end\n")
+
+    // hal.adc has no driver on this family: the family runtime's impl
+    // leaves the ADC's hooks at the trait's, which answer 0 for every
+    // input.
+    line("adc input 0=", hal.adc.read(0))
+    line("adc input 0 mv=", hal.adc.read_mv(0))
+
+    // hal.block, the NVMC driver the board names: its geometry.
+    // tests/flash.sh drives the driver itself.
+    line("block count=", hal.block.count())
+
+    // The clock sources, the family runtime's hooks: a start, then the
+    // clock's report, read until it says started or the bound runs out.
+    hal.clock.hf_start()
+    var hf_spins = 0
+    while hal.clock.hf_started() == 0 and hf_spins < 200000
+        hf_spins = hf_spins + 1
+    line("hf clock started=", hal.clock.hf_started())
+    hal.clock.lf_start()
+    var lf_spins = 0
+    while hal.clock.lf_started() == 0 and lf_spins < 2000000
+        lf_spins = lf_spins + 1
+    line("lf clock started=", hal.clock.lf_started())
+
+// The two Futures the arms resolve, made before the task starts.  An
+// arm takes the caller's Future (embedded-hal-nv 0.2.0), so the arms
+// below allocate nothing and run in a `@no_alloc` function.
+let deadline_f = core.rt.future_new()
+let read_f = core.rt.future_new()
+let second_f = core.rt.future_new()
+
+// Arms the board's deadline on `deadline_f`, set back to pending first,
+// and answers the Future for the caller to await.
+@no_alloc
+fn arm_deadline(timer: BoardTimer, us: Int) -> Future [hw]
+    core.rt.future_reset(deadline_f)
+    let _armed = timer.after_us_arm(us, deadline_f)
+    deadline_f
+
+// Arms one read of the board's console input on `read_f`.
+@no_alloc
+fn arm_read(uart: BoardUart) -> Future [hw]
+    core.rt.future_reset(read_f)
+    let _armed = uart.read_arm(read_f)
+    read_f
+
+// The task prints through str.from_int, which allocates, and runs once,
+// so it is not a steady state; the arms above allocate nothing.  It is
+// at `@tier(rt)` because the DMA transmit it ends with takes a Bytes
+// value, which the embedded tier has no way to build.
+@tier(rt)
+fn async_part() [hw, async, time]
+    let uart = BoardUart { id: 0 }
+    let timer = BoardTimer { id: 0 }
+
+    // The scheduler's own clock: a sleep parks the task until the tick,
+    // TIMER1's interrupt on this family, has counted 30 ms.
+    let s0 = timer.ticks_ms()
+    core.rt.sleep_ms(30)
+    line("sleep ms elapsed=", timer.ticks_ms() - s0)
+
+    let d = arm_deadline(timer, 3000)
+    line("deadline=", core.rt.future_await(d))
+    line("deadline irqs=", timer.deadline_irqs())
+    line("deadline disarm=", flag(timer.deadline_disarm()))
+
+    line("read disarm when idle=", flag(uart.read_disarm()))
+    // A read armed and taken back before a byte arrives.
+    let _taken_back = arm_read(uart)
+    line("read disarm when armed=", flag(uart.read_disarm()))
+    hal.uart.write("send a byte\n")
+    let r = arm_read(uart)
+    // The UART has one receiver, so a second arm is refused.
+    line("second arm=", uart.read_arm(second_f))
+    line("read=", core.rt.future_await(r))
+    line("read irqs=", uart.read_irqs())
+
+    // UartRx, over the console input.
+    line("try with nothing waiting=", or_none(uart.try_read_byte()))
+    hal.uart.write("send two bytes\n")
+    line("read_byte=", uart.read_byte())
+    var got = -1
+    for _i in 0..2000000
+        if got < 0
+            got = or_none(uart.try_read_byte())
+    line("try_read_byte=", got)
+    // The board's own read hook, which `hal.uart.read_byte` reaches.
+    hal.uart.write("send one more byte\n")
+    line("hal read_byte=", hal.uart.read_byte())
+    dma_part()
+    hal.uart.write("probe done\n")
+
+// hal.uart.dma_tx_start under `--hci-uart=physical`: a Bytes value the
+// console sends to the COM port, longer than one transfer, a second
+// transmit while it runs, a byte written while it runs, which goes out
+// after its last byte, and an empty transmit.  The value's last use is
+// the call that starts the transmit, so the driver's hold on it is what
+// keeps the port reading the program's bytes.
+@tier(rt)
+fn dma_part() [hw, async]
+    let data = bytes.from_str("dma 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\n")
+    let f = core.rt.future_new()
+    let g = core.rt.future_new()
+    line("dma bytes=", bytes.len(data))
+    let started = hal.uart.dma_tx_start(data, f)
+    let second = hal.uart.dma_tx_start(bytes.from_str("x"), g)
+    hal.uart.write_byte(33)
+    hal.uart.write_byte(10)
+    line("dma=", started)
+    line("dma second=", second)
+    line("dma second resolved=", core.rt.future_await(g))
+    line("dma done=", core.rt.future_await(f))
+    let e = core.rt.future_new()
+    line("dma empty=", hal.uart.dma_tx_start(bytes.from_str(""), e))
+    line("dma empty resolved=", core.rt.future_await(e))
+
+@tier(rt)
+fn main() [hw, async, time]
+    bsp.board.init()
+    // The watchdog's timeout before any start, 0, and why the chip last
+    // reset; tests/watchdog.sh checks the watchdog itself.
+    line("watchdog timeout=", hal.watchdog.timeout_ms())
+    line("reset reason=", hal.watchdog.reset_reason())
+    sync_part()
+    core.rt.spawn(async_part)
+    core.rt.run()

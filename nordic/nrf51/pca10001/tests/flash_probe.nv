@@ -1,0 +1,216 @@
+// flash_probe — the block device on the PCA10001 (nRF51822)'s flash, exercised
+// through its driver, orbit/bsp/nordic/blocks/nrf_nvmc.nv, and through `hal.block`, with one
+// line per result for tests/flash.sh to check.
+//
+// Every write and erase lands in the reserved region the board's
+// manifest names (`block_region`), whose first erase unit the probe
+// uses: the region holds no program and no other data.  The probe
+// builds its own driver on the region, from the controller's
+// registers declared below, because the board's declaration is visible
+// to its src/bsp.nv only, and asks it for its erase size and write
+// granularity, erases, writes, writes again, and has it refuse what it
+// must refuse.  Then it moves a block through `hal.block`, and asks the
+// driver about two regions the board does not have.  Last, it leaves a
+// pattern at the region's start for the suite to read through the
+// probe.
+
+use core.rt
+use nrf_nvmc
+
+// The NVMC, at the address the board's declaration gives it.
+peripheral NVMC_PROBE at 0x4001E000
+    register READY at 0x400 : u32
+    register CONFIG at 0x504 : u32
+    register ERASEPAGE at 0x508 : u32
+
+// The bytes the probe writes in one go: a whole number of write units
+// on every chip of the catalogue.
+const SPAN = 256
+
+// The driver on the `size` bytes of flash from `base`.
+fn device(base: Int, size: Int) -> NrfNvmc
+    NrfNvmc { nvmc: NrfNvmcRegs.of(NVMC_PROBE), base: base, size: size }
+
+// The microsecond clock: TIMER0, through hal.timer (the Cortex-M0 has
+// no cycle counter).
+const STAMPS_PER_US = 1
+
+fn stamp() -> Int [hw, mutate]
+    hal.timer.ticks_us()
+
+// The microseconds since `t0`, a stamp.
+fn since_us(t0: Int) -> Int [hw, mutate]
+    ((stamp() - t0) & 0xFFFFFFFF) / STAMPS_PER_US
+
+// One result, and a pause: the log's RTT buffer drops what does not fit,
+// and a slow probe (the PCA10001's J-Link on the nRF51) reads it
+// slower than the probe prints its lines.
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+    hal.timer.delay_ms(10)
+
+// Byte `i` of a pattern: 1 the first write's, 2 the second's, which
+// clears more bits of the first and sets none, 3 all ones.
+fn pattern(kind: Int, i: Int) -> Int
+    let first = (i * 7 + 3) & 0xFF
+    if kind == 1
+        return first
+    if kind == 2
+        return first & 0xA5
+    0xFF
+
+// Fills `buf` with `n` bytes of pattern `kind`.
+fn fill(var buf: Vec[u8; 512], n: Int, kind: Int)
+    buf.clear()
+    for i in 0..n
+        let _ = buf.push(pattern(kind, i) as u8)
+
+// How many of the `n` bytes of flash from `addr` hold pattern `kind`.
+fn matching(addr: Int, n: Int, kind: Int) -> Int [hw]
+    var m = 0
+    for i in 0..n
+        if hw.mem_read8(addr + i) == pattern(kind, i)
+            m = m + 1
+    m
+
+// Arms one operation of `hal.block` and answers what its Future
+// resolved with, -100 when the two differ.
+fn block_op(f: Future, op: Int, b: Int) -> Int [hw, async]
+    var rc = 0
+    if op == 0
+        rc = hal.block.read_arm(b, f)
+    else if op == 1
+        rc = hal.block.write_arm(b, f)
+    else
+        rc = hal.block.erase_arm(b, f)
+    let v = core.rt.future_await(f)
+    if rc != v
+        return -100
+    v
+
+fn main() [hw, async, mutate]
+    bsp.board.init()
+    hal.uart.write("flash probe\n")
+    // probe-rs attaches while this line goes out, and on some chips an
+    // erase holds the bus, so a debug access during it faults (the
+    // STM32H7's does): the attach is done before the first erase.
+    hal.timer.delay_ms(500)
+    let base = bsp.board.block_region_start()
+    let size = bsp.board.block_region_bytes()
+    let d = device(base, size)
+    let e = d.erase_size()
+    let w = d.write_size()
+    line("erase size=", e)
+    line("write size=", w)
+    line("region=", base)
+    line("region bytes=", size)
+
+    // The device's geometry, and the blocks it does not have.
+    let n = hal.block.count()
+    line("count=", n)
+    line("size=", hal.block.size())
+    let f = core.rt.future_new()
+    line("read -1=", block_op(f, 0, -1))
+    line("read count=", block_op(f, 0, n))
+    line("write count=", block_op(f, 1, n))
+    line("erase count=", block_op(f, 2, n))
+
+    // The region's first erase unit: erase, write, write again.
+    var buf: Vec[u8; 512] = Vec.new()
+    let t0 = stamp()
+    let erased_rc = d.erase(base)
+    let erase_us = since_us(t0)
+    line("erase first=", erased_rc)
+    line("erase us=", erase_us)
+    var erased = 0
+    for i in 0..e
+        if hw.mem_read8(base + i) == 0xFF
+            erased = erased + 1
+    line("erased bytes=", erased)
+    fill(var buf, SPAN, 1)
+    let t2 = stamp()
+    let written_rc = d.write(base, var buf)
+    let write_us = since_us(t2)
+    line("write first=", written_rc)
+    line("write us=", write_us)
+    line("first read back=", matching(base, SPAN, 1))
+    fill(var buf, SPAN, 2)
+    let second = d.write(base, var buf)
+    line("write second=", second)
+    line("second read back=", matching(base, SPAN, 2))
+    line("first kept=", matching(base, SPAN, 1))
+    // What the flash holds now: the second pattern when the chip took
+    // the second write, the first when it refused it.
+    let now = if second == 0 then 2 else 1
+    fill(var buf, SPAN, 3)
+    line("sets bits=", d.write(base, var buf))
+    line("kept after refusal=", matching(base, SPAN, now))
+
+    // What the driver refuses, by name.
+    line("misaligned erase=", d.erase(base + w))
+    fill(var buf, SPAN, 1)
+    line("misaligned write=", d.write(base + 1, var buf))
+    fill(var buf, w + 1, 1)
+    line("misaligned length=", d.write(base + SPAN, var buf))
+    line("outside erase below=", d.erase(base - e))
+    line("outside erase above=", d.erase(base + size))
+    fill(var buf, SPAN, 1)
+    line("outside write below=", d.write(base - SPAN, var buf))
+    line("outside write across=", d.write(base + size - w, var buf))
+    line("kept after refusals=", matching(base, SPAN, now))
+    line("erase again=", d.erase(base))
+    erased = 0
+    for i in 0..e
+        if hw.mem_read8(base + i) == 0xFF
+            erased = erased + 1
+    line("erased again=", erased)
+
+    // A block through `hal.block`: erase, read, write, read back.
+    line("erase 0=", block_op(f, 2, 0))
+    line("read 0 after erase=", block_op(f, 0, 0))
+    var ones = 0
+    for i in 0..512
+        if hal.block.buf_get(i) == 0xFF
+            ones = ones + 1
+    line("bytes reading 0xFF=", ones)
+    for i in 0..512
+        hal.block.buf_set(i, pattern(1, i))
+    line("write 0=", block_op(f, 1, 0))
+    for i in 0..512
+        hal.block.buf_set(i, 0)
+    line("read 0=", block_op(f, 0, 0))
+    var back = 0
+    for i in 0..512
+        if hal.block.buf_get(i) == pattern(1, i)
+            back = back + 1
+    line("bytes read back=", back)
+    line("irqs=", hal.block.irq_count())
+    line("disarm=", if hal.block.disarm() then 1 else 0)
+
+    // A block shorter than 512 bytes: the rest of it reads 0xFF.
+    fill(var buf, 6, 1)
+    line("short write=", if d.write_block(0, var buf) then 1 else 0)
+    var short = 0
+    for i in 0..512
+        let want = if i < 6 then pattern(1, i) else 0xFF
+        if hw.mem_read8(base + i) == want
+            short = short + 1
+    line("short read back=", short)
+
+    // Regions the driver refuses, read through the driver.
+    let misaligned = device(base + e / 2, e)
+    line("misaligned count=", misaligned.block_count())
+    line("misaligned size=", misaligned.block_size())
+    line("misaligned region erase=", misaligned.erase(base + e / 2))
+    let beyond = device(base, size + e)
+    line("beyond count=", beyond.block_count())
+
+    // The pattern the suite reads through the probe.
+    let _ = d.erase(base)
+    fill(var buf, SPAN, 1)
+    line("final write=", d.write(base, var buf))
+    hal.uart.write("probe done\n")
+    loop
+        pass

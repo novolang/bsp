@@ -1,0 +1,469 @@
+// nrf52/rng_nrf52.nv — random octets from the true random number generator of the nRF52840, for
+// the Controller's LE Rand command and for the keys and diversifiers it draws.
+//
+// The generator (nRF52840 Product Specification, RNG) produces one octet at a time from thermal
+// noise.  With the bias correction on (CONFIG.DERCEN) it takes up to 677 microseconds an octet, so
+// the 32 octets of a private key take 22 milliseconds; the octets are held in a pool of 32 until
+// a request takes them.  The module of the generator draws current only while it runs, so it is started when
+// a request is open and stopped when the request has its octets: a request is a hold, as in
+// `rng_nrf54.nv`, and the same calls serve the same image.
+//
+// THE CONTRACT OF AN IMAGE.  Call `start` once at boot.  Call `expire(now)` first in every turn of the
+// main loop, with the loop's time in microseconds: it ends a request nobody serves, which would leave the
+// generator running.  A consumer that must fail after a time of its own asks through `request`, which
+// counts from the time the consumer gives.  `try_take12` and `try_take32` hold from the first call that
+// finds the pool short until the call that takes the octets, so a main loop that asks again in each turn never
+// waits for the generator.  `take8`, `take12` and `take32` wait inside the call.
+
+use std.test
+
+const RNG = 0x4000D000
+const TASKS_START = 0x000
+const TASKS_STOP = 0x004
+const EVENTS_VALRDY = 0x100
+const CONFIG = 0x504
+const VALUE = 0x508
+
+// The octets the pool holds, the largest request.
+const POOL_OCTETS = 32
+
+// Reads of the generator before a blocking call gives up: the longest wait for 32 octets is 22 milliseconds, which
+// is about 1.4 million reads at 64 MHz, and the bound is twice that.
+const WAIT_SPINS = 3000000
+
+// The microseconds a request of the `try_` calls may hold the generator without its octets being taken: the
+// time a request that its caller dropped leaves the generator running.  `expire` ends it.
+const ASK_US = 200000
+
+// The pool, and the octets in it.
+static POOL : [u8; 32]
+var have = 0
+
+// The holders of the generator: the requests that wait for octets, counted.
+var holds = 0
+
+// The loop's time at the last call of `expire`, in microseconds.
+var turn_now = 0
+
+// What the image prints (`stat`): the starts of the generator, the longest wait of a request of the `try_` calls from
+// its first call to its octets, and the requests `expire` ended.
+var starts = 0
+var wait_max = 0
+var expired = 0
+
+// The time of the first call of the request of the `try_` calls that holds the generator across turns of the
+// caller's loop, -1 for none.
+var asked_at = -1
+
+// The octets of the pool read so far by `fifo_word`.
+var read_at = 0
+
+// Start the generator with the bias correction on and an empty pool.
+@no_alloc
+fn run_generator() [hw, mutate]
+    hw.mmio_write(RNG + CONFIG, 32, 1)
+    hw.mmio_write(RNG + EVENTS_VALRDY, 32, 0)
+    hw.mmio_write(RNG + TASKS_START, 32, 1)
+    have = 0
+    read_at = 0
+
+@no_alloc
+fn halt_generator() [hw, mutate]
+    hw.mmio_write(RNG + TASKS_STOP, 32, 1)
+
+// The call of the image's boot: the generator stopped.
+@no_alloc
+fn start() [hw, mutate]
+    holds = 0
+    asked_at = -1
+    halt_generator()
+    have = 0
+
+// Take a hold: the first one starts the generator.
+@no_alloc
+fn hold() [hw, mutate]
+    if holds == 0
+        run_generator()
+        starts = starts + 1
+    holds = holds + 1
+
+// Give a hold back: the last one stops the generator.  A release with no hold does nothing.
+@no_alloc
+fn release() [hw, mutate]
+    if holds == 0
+        return
+    holds = holds - 1
+    if holds == 0
+        halt_generator()
+
+// The holds taken.
+@no_alloc
+fn holders() -> Int
+    holds
+
+// The octets in the pool.
+@no_alloc
+fn level() -> Int
+    have
+
+// One step of a request that holds the generator: an octet that has come is put in the pool, and the answer is
+// whether the pool holds `n` octets.
+@no_alloc
+fn step(n: Int) -> Bool [hw, mutate]
+    if have < POOL_OCTETS and hw.mmio_read(RNG + EVENTS_VALRDY, 32) != 0
+        hw.mem_write8(addr_of(POOL) + have, hw.mmio_read(RNG + VALUE, 32) & 0xFF)
+        hw.mmio_write(RNG + EVENTS_VALRDY, 32, 0)
+        have = have + 1
+    have >= n
+
+// Wait, with the bound, until the pool holds `n` octets; false when the generator did not produce them.  The caller
+// holds the generator.
+@no_alloc
+pub fn wait_octets(n: Int) -> Bool [hw, mutate]
+    for _ in 0..WAIT_SPINS
+        if step(n)
+            return true
+    false
+
+// Whether a request of the `try_` calls has `n` octets: the first call takes the hold, and the hold stays until `done`.
+@no_alloc
+fn ready(n: Int) -> Bool [hw, mutate]
+    if asked_at < 0
+        hold()
+        asked_at = turn_now
+    step(n)
+
+// The loop's time is `now`: a request of the `try_` calls that has waited more than `ASK_US` ends, its hold goes.
+@no_alloc
+fn expire(now: Int) [hw, mutate]
+    turn_now = now
+    if waited() > ASK_US
+        expired = expired + 1
+        asked_at = -1
+        release()
+
+// The request of the `try_` calls is served: its hold goes, and the pool is empty again.
+@no_alloc
+fn done() [hw, mutate]
+    if asked_at >= 0
+        if turn_now - asked_at > wait_max
+            wait_max = turn_now - asked_at
+        asked_at = -1
+        release()
+    have = 0
+    read_at = 0
+
+// One step of a consumer that fails after a time of its own: 1 when the pool holds `words` words of four octets (the consumer
+// reads them and calls `done`), 0 while they are not there, -1 when `now` is more than `limit_us` after `t0`, the time of the
+// consumer's own first call, and the hold is given back.
+@no_alloc
+fn request(words: Int, now: Int, t0: Int, limit_us: Int) -> Int [hw, mutate]
+    if ready(4 * words)
+        return 1
+    if now - t0 > limit_us
+        asked_at = -1
+        release()
+        return 0 - 1
+    0
+
+// The counters: 0 the starts of the generator, 1 the longest wait of a request of the `try_` calls in microseconds, 2 the
+// requests `expire` ended.
+@no_alloc
+fn stat(i: Int) -> Int
+    if i == 0
+        return starts
+    if i == 1
+        return wait_max
+    expired
+
+// The microseconds the request of the `try_` calls has waited at the loop's time of the last `expire`, 0 for none.
+@no_alloc
+fn waited() -> Int
+    if asked_at < 0
+        return 0
+    turn_now - asked_at
+
+// The next four octets of the pool as a word, the first octet in the low byte.  Call it after `request` answered 1 for at
+// least as many words as are read.
+@no_alloc
+pub fn fifo_word() -> Int [hw, mutate]
+    var w = 0
+    for k in 0..4
+        w = w | int.shl(hw.mem_read8(addr_of(POOL) + read_at + k) & 0xFF, 8 * k)
+    read_at = read_at + 4
+    w
+
+// Copy the first `n` octets of the pool into `v`.
+@no_alloc
+fn copy_out12(var v: Vec[u8; 12]) [hw]
+    for i in 0..12
+        v[i] = (hw.mem_read8(addr_of(POOL) + i) & 0xFF) as u8
+
+@no_alloc
+fn copy_out32(var v: Vec[u8; 32]) [hw]
+    for i in 0..32
+        v[i] = (hw.mem_read8(addr_of(POOL) + i) & 0xFF) as u8
+
+// Take 12 octets for the diversifier and the IV of the Encryption Start procedure.  False when the generator did not
+// produce them within the bound.
+@no_alloc
+fn take12(var v: Vec[u8; 12]) -> Bool [hw, mutate]
+    hold()
+    let ok = wait_octets(12)
+    if ok
+        copy_out12(var v)
+    have = 0
+    release()
+    ok
+
+// The same without waiting for the generator: false while the pool is short, with the generator running until a call finds
+// the octets.  Ask again at each turn of the loop.
+@no_alloc
+fn try_take12(var v: Vec[u8; 12]) -> Bool [hw, mutate]
+    if not ready(12)
+        return false
+    copy_out12(var v)
+    done()
+    true
+
+// Take 32 octets: the private key of LE Read Local P-256 Public Key.
+@no_alloc
+fn take32(var v: Vec[u8; 32]) -> Bool [hw, mutate]
+    hold()
+    let ok = wait_octets(32)
+    if ok
+        copy_out32(var v)
+    have = 0
+    release()
+    ok
+
+// The same without waiting for the generator, as `try_take12`.
+@no_alloc
+fn try_take32(var v: Vec[u8; 32]) -> Bool [hw, mutate]
+    if not ready(32)
+        return false
+    copy_out32(var v)
+    done()
+    true
+
+// ── Tests ───────────────────────────────────────────────────────────
+//
+// On a host the registers are cells the runtime keeps: a test sets VALRDY and VALUE to deliver an octet.
+
+fn deliver(b: Int) [hw, mutate]
+    hw.mmio_write(RNG + VALUE, 32, b)
+    hw.mmio_write(RNG + EVENTS_VALRDY, 32, 1)
+
+@test
+fn test_the_boot_call_stops_the_generator_and_empties_the_pool()
+    start()
+    test.assert_eq(holders(), 0)
+    test.assert_eq(level(), 0)
+
+@test
+fn test_the_first_hold_starts_the_generator_with_bias_correction_and_the_last_release_stops_it()
+    start()
+    hold()
+    test.assert_eq(hw.mmio_read(RNG + CONFIG, 32), 1)
+    test.assert_eq(hw.mmio_read(RNG + TASKS_START, 32), 1)
+    hw.mmio_write(RNG + TASKS_STOP, 32, 0)
+    hold()
+    test.assert_eq(holders(), 2)
+    release()
+    test.assert_eq(hw.mmio_read(RNG + TASKS_STOP, 32), 0)
+    release()
+    test.assert_eq(hw.mmio_read(RNG + TASKS_STOP, 32), 1)
+    test.assert_eq(holders(), 0)
+
+@test
+fn test_a_release_with_no_hold_changes_nothing()
+    start()
+    hw.mmio_write(RNG + TASKS_STOP, 32, 0)
+    release()
+    test.assert_eq(holders(), 0)
+    test.assert_eq(hw.mmio_read(RNG + TASKS_STOP, 32), 0)
+
+@test
+fn test_an_octet_that_arrives_goes_into_the_pool_one_at_a_time()
+    start()
+    hold()
+    hw.mmio_write(RNG + EVENTS_VALRDY, 32, 0)
+    test.assert(not step(1))
+    deliver(0xAB)
+    test.assert(step(1))
+    test.assert_eq(level(), 1)
+    test.assert_eq(hw.mmio_read(RNG + EVENTS_VALRDY, 32), 0)
+    test.assert(not step(2))
+    release()
+
+@test
+fn test_a_full_pool_takes_no_more_octets()
+    start()
+    hold()
+    for _ in 0..40
+        deliver(1)
+        let _s = step(1)
+    test.assert_eq(level(), POOL_OCTETS)
+    release()
+
+@test
+fn test_a_request_that_asks_every_turn_holds_once_until_it_is_served()
+    start()
+    hw.mmio_write(RNG + EVENTS_VALRDY, 32, 0)
+    var v: Vec[u8; 12] = Vec.new()
+    for _ in 0..12
+        let _z = v.push(0)
+    test.assert(not try_take12(var v))
+    test.assert(not try_take12(var v))
+    test.assert_eq(holders(), 1)
+    for i in 0..12
+        deliver(i + 1)
+        test.assert_eq(try_take12(var v), i == 11)
+    test.assert_eq(holders(), 0)
+    test.assert_eq(v[0] as Int, 1)
+    test.assert_eq(v[11] as Int, 12)
+    test.assert_eq(level(), 0)
+
+@test
+fn test_the_32_octet_request_takes_32_octets()
+    start()
+    var v: Vec[u8; 32] = Vec.new()
+    for _ in 0..32
+        let _z = v.push(0)
+    test.assert(not try_take32(var v))
+    for i in 0..32
+        deliver(100 + i)
+        test.assert_eq(try_take32(var v), i == 31)
+    test.assert_eq(v[0] as Int, 100)
+    test.assert_eq(v[31] as Int, 131)
+    test.assert_eq(holders(), 0)
+
+@test
+fn test_a_blocking_take_waits_for_the_octets_and_gives_up_without_them()
+    start()
+    hw.mmio_write(RNG + EVENTS_VALRDY, 32, 0)
+    var v: Vec[u8; 12] = Vec.new()
+    for _ in 0..12
+        let _z = v.push(0)
+    test.assert(not take12(var v))
+    test.assert_eq(holders(), 0)
+    deliver(7)
+    var w: Vec[u8; 32] = Vec.new()
+    for _ in 0..32
+        let _z = w.push(0)
+    test.assert(not take32(var w))
+    test.assert_eq(holders(), 0)
+
+@test
+fn test_a_blocking_take_returns_the_octets_that_are_there()
+    start()
+    hold()
+    for i in 0..32
+        deliver(50 + i)
+        let _s = step(32)
+    var w: Vec[u8; 32] = Vec.new()
+    for _ in 0..32
+        let _z = w.push(0)
+    test.assert(wait_octets(32))
+    copy_out32(var w)
+    test.assert_eq(w[3] as Int, 53)
+    release()
+
+@test
+fn test_a_request_nobody_serves_is_ended_after_its_time()
+    start()
+    hw.mmio_write(RNG + EVENTS_VALRDY, 32, 0)
+    expire(1000)
+    var v: Vec[u8; 12] = Vec.new()
+    for _ in 0..12
+        let _z = v.push(0)
+    test.assert(not try_take12(var v))
+    expire(1000 + ASK_US)
+    test.assert_eq(holders(), 1)
+    expire(1000 + ASK_US + 1)
+    test.assert_eq(holders(), 0)
+    test.assert_eq(stat(2), expired)
+    test.assert(expired >= 1)
+    test.assert_eq(waited(), 0)
+
+@test
+fn test_expire_with_no_request_changes_nothing()
+    start()
+    hold()
+    expire(100000000)
+    test.assert_eq(holders(), 1)
+    release()
+
+@test
+fn test_a_consumer_with_a_time_of_its_own_gets_its_words_or_gives_up_after_it()
+    start()
+    hw.mmio_write(RNG + EVENTS_VALRDY, 32, 0)
+    test.assert_eq(request(2, 1000, 1000, 100000), 0)
+    test.assert_eq(request(2, 1000 + 100000, 1000, 100000), 0)
+    test.assert_eq(holders(), 1)
+    test.assert_eq(request(2, 1000 + 100001, 1000, 100000), 0 - 1)
+    test.assert_eq(holders(), 0)
+    // With the octets there, the words come out in order, the first octet in the low byte.  The first ask starts the generator, which
+    // forgets the octets that came before.
+    test.assert_eq(request(2, 5000000, 5000000, 100000), 0)
+    for i in 0..8
+        deliver(i + 1)
+        let _r = request(2, 5000000, 5000000, 100000)
+    test.assert_eq(request(2, 5000000, 5000000, 100000), 1)
+    test.assert_eq(fifo_word(), 0x04030201)
+    test.assert_eq(fifo_word(), 0x08070605)
+    done()
+    test.assert_eq(holders(), 0)
+
+@test
+fn test_the_counters_give_the_starts_the_longest_wait_and_the_requests_expire_ended()
+    start()
+    hw.mmio_write(RNG + EVENTS_VALRDY, 32, 0)
+    let s0 = stat(0)
+    expire(1000)
+    var v: Vec[u8; 12] = Vec.new()
+    for _ in 0..12
+        let _z = v.push(0)
+    test.assert(not try_take12(var v))
+    expire(1700)
+    for i in 0..12
+        deliver(i)
+        let _t = try_take12(var v)
+    test.assert_eq(stat(0), s0 + 1)
+    test.assert(stat(1) >= 700)
+    test.assert_eq(stat(1), wait_max)
+
+@test
+fn test_a_blocking_take_copies_out_the_octets_a_holder_has_already_collected()
+    start()
+    hold()
+    for i in 0..32
+        deliver(10 + i)
+        let _s = step(32)
+    var v: Vec[u8; 12] = Vec.new()
+    for _ in 0..12
+        let _z = v.push(0)
+    test.assert(take12(var v))
+    test.assert_eq(v[0] as Int, 10)
+    test.assert_eq(v[11] as Int, 21)
+    test.assert_eq(level(), 0)
+    test.assert_eq(holders(), 1)
+    release()
+    hold()
+    for i in 0..32
+        deliver(60 + i)
+        let _s = step(32)
+    var w: Vec[u8; 32] = Vec.new()
+    for _ in 0..32
+        let _z = w.push(0)
+    test.assert(take32(var w))
+    test.assert_eq(w[0] as Int, 60)
+    test.assert_eq(w[31] as Int, 91)
+    release()
+
+@test
+fn test_the_end_of_a_request_nobody_made_changes_nothing_but_the_pool()
+    start()
+    done()
+    test.assert_eq(holders(), 0)
+    test.assert_eq(waited(), 0)

@@ -1,0 +1,147 @@
+// nrf_wdt: the watchdog timer of Nordic's nRF51, nRF52 and nRF53
+// chips, behind `hal.watchdog`.
+//
+// The driver is written from the nRF52840 Product Specification v1.11,
+// chapter WDT (Watchdog timer), and checked against the nRF51 Series
+// Reference Manual v3.0, chapter WDT, and the nRF5340 Product
+// Specification v1.3, chapter WDT, whose registers are at the same
+// offsets with the same values:
+//
+//   - TASKS_START (+0x000): starts the counter;
+//   - TASKS_STOP (+0x004): stops it, on the nRF5340 alone, and only
+//     when CONFIG.STOPEN was set before the start and TSEN holds the
+//     key;
+//   - RUNSTATUS (+0x400): bit 0 while the counter runs;
+//   - CRV (+0x504): the counter's reload value, at least 15; the
+//     timeout is (CRV + 1) / 32768 s;
+//   - RREN (+0x508): the reload request registers that are enabled;
+//   - CONFIG (+0x50C): bit 0 runs the counter while the CPU sleeps, bit
+//     3 while a debugger halts it, bit 6 (nRF5340) lets TASKS_STOP stop
+//     it;
+//   - TSEN (+0x520, nRF5340): the key 0x6E524635 enables TASKS_STOP;
+//   - RR[n] (+0x600 + 4n): the key 0x6E524635 written to every enabled
+//     one reloads the counter.
+//
+// The counter counts the 32.768 kHz low-frequency clock, which the
+// watchdog starts on its own, from the RC oscillator when no other
+// source runs.  Uncalibrated, the nRF52840's RC oscillator is within
+// ±4.5 % (its product specification's f_TOL,LFRC); the boards' watchdog
+// suites hold each chip's measured timeout to ±5 % of the timeout asked.
+// The crystal the clock_lf_start hook selects is within its own few
+// tens of ppm.  The longest timeout is 2^32 counts, 131072 s
+// (36.4 hours); the step is one count, 30.5 µs, and the shortest
+// timeout 16 counts.  CRV, RREN and CONFIG cannot be written while the
+// counter runs, so a running watchdog keeps its timeout until a reset.
+// On the nRF51 and nRF52 nothing stops it but a reset, and a soft
+// reset (a debugger's included) does not either; on the nRF5340 the
+// driver sets STOPEN and the stop task stops it.
+//
+// The fixes kept, from Embassy's embassy-nrf wdt driver (wdt.rs):
+//
+//   - a watchdog started before the program, by a boot loader or by
+//     the image before a soft reset, cannot be reconfigured, so `start`
+//     on a running watchdog answers whether it already runs the
+//     timeout asked, and takes no other;
+//   - every enabled reload request register must be written for a
+//     feed to count, so `feed` writes each register RREN enables, not
+//     only RR[0], which the driver itself enables;
+//   - the counter pauses while a debugger halts the CPU (CONFIG.HALT
+//     0), so a session at a breakpoint is not reset under it, and runs
+//     while the CPU sleeps (CONFIG.SLEEP 1), so a program stuck in
+//     `wfi` is caught.
+
+// The registers, the keys and the bits.
+let WDT_TASKS_START = 0x000
+let WDT_TASKS_STOP = 0x004
+let WDT_RUNSTATUS = 0x400
+let WDT_CRV = 0x504
+let WDT_RREN = 0x508
+let WDT_CONFIG = 0x50C
+let WDT_TSEN = 0x520
+let WDT_RR0 = 0x600
+let WDT_KEY = 0x6E524635
+let WDT_CONFIG_SLEEP = 1
+let WDT_CONFIG_STOPEN = 64
+
+// The low-frequency clock's rate, and the longest timeout in
+// milliseconds, 2^32 counts.
+let WDT_LFCLK_HZ = 32768
+let WDT_LONGEST_MS = 131072000
+
+// The watchdog at `base`; `stoppable` is 1 on the nRF5340, whose
+// watchdog has a stop task, and 0 on the nRF51 and nRF52.
+pub @value
+struct NrfWdt
+    base: Int
+    stoppable: Int
+
+// The watchdog's operations carry the names of embedded-hal-nv's
+// `Watchdog`; `hal.watchdog` reaches them through the board's
+// `@hal(watchdog)` function.
+impl NrfWdt
+    // Starts the watchdog with the reload value nearest `timeout_ms`.
+    // A timeout of 0 or less, or past 131072000 ms, is refused.  On a
+    // watchdog that runs already the timeout cannot change: the start
+    // answers whether it runs this one, and feeds it when it does.
+    @no_alloc
+    fn start(self, timeout_ms: Int) -> Bool [hw]
+        if timeout_ms <= 0 or timeout_ms > WDT_LONGEST_MS
+            return false
+        let crv = nrf_wdt_crv(timeout_ms)
+        if nrf_wdt_running(self.base)
+            if hw.mmio_read(self.base + WDT_CRV, 32) != crv
+                return false
+            self.feed()
+            return true
+        let config = if self.stoppable != 0 then WDT_CONFIG_SLEEP | WDT_CONFIG_STOPEN else WDT_CONFIG_SLEEP
+        hw.mmio_write(self.base + WDT_CONFIG, 32, config)
+        hw.mmio_write(self.base + WDT_CRV, 32, crv)
+        hw.mmio_write(self.base + WDT_RREN, 32, 1)
+        hw.mmio_write(self.base + WDT_TASKS_START, 32, 1)
+        true
+
+    // Writes the key to every reload request register RREN enables.
+    @no_alloc
+    fn feed(self) [hw]
+        let rren = hw.mmio_read(self.base + WDT_RREN, 32)
+        for n in 0..8
+            if (rren & int.shl(1, n)) != 0
+                hw.mmio_write(self.base + WDT_RR0 + 4 * n, 32, WDT_KEY)
+
+    // The timeout CRV holds, in milliseconds to the nearest; 0 while the
+    // counter is stopped.
+    @no_alloc
+    fn timeout_ms(self) -> Int [hw]
+        if not nrf_wdt_running(self.base)
+            return 0
+        ((hw.mmio_read(self.base + WDT_CRV, 32) + 1) * 1000 + WDT_LFCLK_HZ / 2) / WDT_LFCLK_HZ
+
+    @no_alloc
+    fn can_stop(self) -> Bool [hw]
+        self.stoppable != 0
+
+    // Stops the counter on the nRF5340, and answers whether it stopped
+    // within the wait; refused on the nRF51 and nRF52.
+    @no_alloc
+    fn stop(self) -> Bool [hw]
+        // cov: skip — runs only on the nRF5340, whose watchdog has a stop task (stoppable 1); the nRF5340-DK's watchdog suite runs it, and on an nRF51 or nRF52 it is unreachable
+        if self.stoppable != 0
+            hw.mmio_write(self.base + WDT_TSEN, 32, WDT_KEY)
+            hw.mmio_write(self.base + WDT_TASKS_STOP, 32, 1)
+            for _ in 0..100000
+                if not nrf_wdt_running(self.base)
+                    return true
+            return false
+        // cov: skip — runs only on an nRF51 or nRF52, whose watchdog nothing stops (stoppable 0); on the nRF5340 it is unreachable
+        false
+
+// The reload value nearest `timeout_ms`.  A millisecond is 33 counts,
+// so the least timeout `start` takes is above the least reload value,
+// 15.
+@no_alloc
+fn nrf_wdt_crv(timeout_ms: Int) -> Int
+    (timeout_ms * WDT_LFCLK_HZ + 500) / 1000 - 1
+
+@no_alloc
+fn nrf_wdt_running(base: Int) -> Bool
+    (hw.mmio_read(base + WDT_RUNSTATUS, 32) & 1) != 0

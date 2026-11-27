@@ -1,0 +1,129 @@
+// pl022_spi — an SPI controller of the Arm PrimeCell PL022 synchronous
+// serial port, the SSP block of the Arm MPS2 machines.
+//
+// The driver is the controller in its master role, 8-bit frames in the
+// Motorola SPI format, moved a byte at a time through the eight-entry
+// FIFOs: a byte written to the data register is shifted out while one
+// is shifted in, and the controller then holds the received byte in
+// its receive FIFO.  Chip select is a GPIO pin the caller drives, so
+// the controller's own SSPFSSOUT is left unused.
+//
+// With `loopback` set, the controller's loop-back mode (SSPCR1.LBM)
+// connects its transmit shift register to its receive one, so each
+// byte read is the byte sent.  It proves the controller and the driver
+// on a machine with nothing on the bus, as QEMU's MPS2 machines have.
+//
+// The register offsets and bits are the PL022 Technical Reference
+// Manual's (Arm DDI 0194), chapter 3.
+
+// The registers.
+let SSPCR0 = 0x00
+let SSPCR1 = 0x04
+let SSPDR = 0x08
+let SSPSR = 0x0C
+let SSPCPSR = 0x10
+
+// SSPCR0: the data size minus one in bits 3:0, the clock's idle level
+// (SPO) in bit 6 and its sampling edge (SPH) in bit 7, and the serial
+// clock rate (SCR) in bits 15:8.
+let CR0_8BIT = 7
+let CR0_SPO = 0x40
+let CR0_SPH = 0x80
+
+// SSPCR1: loop-back, the port enable, and the slave select (0 is the
+// master role).
+let CR1_LBM = 1
+let CR1_SSE = 2
+
+// SSPSR: the transmit FIFO not full, the receive FIFO not empty.
+let SR_TNF = 2
+let SR_RNE = 4
+
+// `base` is the controller's address, `clock_hz` its SSPCLK, and
+// `loopback` 1 to read back each byte sent and 0 to drive the pins.
+pub @value
+struct Pl022Spi
+    base: Int
+    clock_hz: Int
+    loopback: Int
+
+// The controller's operations carry the names of embedded-hal-nv's
+// `SpiBus`, as its own methods; `hal.spi` reaches them through the
+// board's `@hal(spi)` function.
+impl Pl022Spi
+    @no_alloc
+    fn reg(self, off: Int) -> Int [hw]
+        hw.mmio_read(self.base + off, 32)
+
+    @no_alloc
+    fn set_reg(self, off: Int, v: Int) [hw]
+        hw.mmio_write(self.base + off, 32, v)
+
+    // The prescaler, an even number from 2 to 254 (SSPCPSR), and the
+    // serial clock rate, 0 to 255 (SSPCR0.SCR), whose bit rate
+    // clock_hz / (cpsr * (1 + scr)) is the fastest at or below `freq`,
+    // packed as cpsr * 256 + scr.  A rate below the slowest the
+    // controller gives, or a `freq` of 0 or less, is the slowest.
+    @no_alloc
+    fn divisors(self, freq: Int) -> Int
+        let f = if freq > 0 then freq else 1
+        for i in 1..128
+            let cpsr = i * 2
+            // The smallest 1 + scr with clock_hz / (cpsr * (1 + scr)) <= f,
+            // which is at least 1.
+            let div = (self.clock_hz + cpsr * f - 1) / (cpsr * f)
+            if div <= 256
+                return cpsr * 256 + div - 1
+        254 * 256 + 255
+
+    // Stops the port, sets the rate and the mode, empties the receive
+    // FIFO of anything a previous user left, and starts the port.
+    // `mode` is the SPI mode, 0 to 3: bit 1 the clock's idle level,
+    // bit 0 the sampling edge.
+    @no_alloc
+    fn init(self, freq: Int, mode: Int) [hw]
+        self.set_reg(SSPCR1, 0)
+        let d = self.divisors(freq)
+        var cr0 = CR0_8BIT | int.shl(d & 0xFF, 8)
+        if (mode & 2) != 0
+            cr0 = cr0 | CR0_SPO
+        if (mode & 1) != 0
+            cr0 = cr0 | CR0_SPH
+        self.set_reg(SSPCR0, cr0)
+        self.set_reg(SSPCPSR, int.shr_logical(d, 8))
+        // The receive FIFO holds eight entries, so eight reads empty it;
+        // a read of an empty FIFO changes nothing.
+        for _i in 0..8
+            let _ = self.reg(SSPDR)
+        var cr1 = CR1_SSE
+        if self.loopback != 0
+            cr1 = cr1 | CR1_LBM
+        self.set_reg(SSPCR1, cr1)
+
+    // One byte each way: waits for room in the transmit FIFO, writes
+    // `b`, and waits for the byte received while it was sent.
+    @no_alloc
+    fn transfer(self, b: Int) -> Int [hw]
+        while (self.reg(SSPSR) & SR_TNF) == 0
+            // cov: skip — QEMU's PL022 moves a byte the moment it is written, so its FIFOs never hold the core
+            pass
+        self.set_reg(SSPDR, b & 0xFF)
+        while (self.reg(SSPSR) & SR_RNE) == 0
+            // cov: skip — QEMU's PL022 moves a byte the moment it is written, so its FIFOs never hold the core
+            pass
+        self.reg(SSPDR) & 0xFF
+
+    // Sends every byte of `data` and drops the bytes received.
+    fn write(self, data: [u8]) [hw]
+        for b in data
+            let _ = self.transfer(b as Int)
+
+    // Reads `n` bytes, clocking out 0xFF for each.  A list of bytes
+    // takes an 8-byte slot in the arena for each element on a device, which is the rt
+    // tier's.
+    @tier(rt)
+    fn read(self, n: Int) -> [u8] [hw]
+        var out: [u8] = list.with_capacity(n)
+        for _i in 0..n
+            let _ = list.try_push(out, self.transfer(0xFF) as u8)
+        out

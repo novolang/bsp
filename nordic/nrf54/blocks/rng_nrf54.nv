@@ -1,0 +1,544 @@
+// nrf54/rng_nrf54.nv — random octets from the true random number generator of
+// the nRF54L's CRACEN, for the Controller's LE Rand command.
+//
+// The generator fills a FIFO of 32-bit words with conditioned entropy.  It
+// has to be started with a soft reset and a configuration, and the first four
+// words it produces are not data: they are written back as the key of its
+// AES conditioning, as the vendor's driver does.  The configuration is the
+// vendor's for the nRF54LM20A: a sampling period of 1, a warm-up of 512, four
+// 128-bit blocks of conditioning and the ring oscillators concatenated.
+//
+// THE MODULE IS ON ONLY WHILE IT IS USED.  CRACEN.ENABLE's RNG bit, left
+// set, costs 1.33 mA on the nRF54LM20 DK whatever the generator does (a sleeping Controller
+// read 2.206 mA with it and 0.876 mA without, the kit on P14, LDO), and the data
+// sheet says to disable the module when it is not needed ("CRACEN, Low power").  `hold` enables it, configures the
+// generator and counts the holders, and `release` disables it when the last holder lets go, so the FIFO is filled in a burst for the
+// words a request asks for and the module is off the rest of the time.  A holder is a request: `take8`, `take12`
+// and `take32` hold, wait, read and release inside one call, and `try_take12` and `try_take32` hold from the first call
+// that finds the FIFO short until the call that reads the words, so a main loop that asks again at each turn never waits for the
+// generator.  `start` is the call of the image's boot: it leaves the module off.  It is
+// the shape of the hold of `planning/POWER-MANAGEMENT.md` (a counted holder, the driver's `suspend` and `resume`); `core.power`'s resources are
+// the closed set of clocks and domains and have none for a peripheral's module, so the count is the driver's own.
+//
+// THE CONTRACT OF AN IMAGE.  Call `start` once at boot.  Call `expire(now)` first in every turn of the main loop, with the loop's time in microseconds: it
+// is the driver's only clock, and a loop that never calls it never ends a request nobody serves, which leaves the module on (1.33 mA) for good.  A consumer that
+// must fail after a time of its own asks through `request`, which counts from the time the consumer gives and does not need `expire`.  There is one request slot for the
+// `try_` calls: a second consumer that asks after the first has been served starts the generator again (a soft reset and the four key words, hundreds of
+// microseconds at most by the counters below), which costs latency and loses nothing.  The blocking `take8`, `take12` and `take32` wait inside the call: the one inside the public
+// key engine's operation (`take8`, for each attempt) adds the start-up to an operation that holds the loop for 25 ms anyway; `stat` gives the start-up the loop saw.
+// The data sheet says the CRACENCORE registers can be used after the module is enabled (nRF54LM20A Product Specification, CRACEN), so a write to them needs no wait; the PKE
+// engine needs its data RAM erased first (`ecdh_nrf54.nv` waits for PKBUSY).
+//
+// The peripherals are in the secure address space, as the application core
+// runs in the Secure state.  The PKE and IKG bit of the same enable word belongs to `ecdh_nrf54.nv`, which turns it on and off around each
+// operation; both drivers read the word and write it back with their own bit changed.
+
+use std.test
+use nrf54_chip
+let CRACEN: Int = nrf54_chip.CRACEN        // the chip package's base (nrf54_chip.nv)
+const CRACEN_ENABLE = 0x400
+const CRACEN_RNG = 2
+
+let CORE: Int = nrf54_chip.CRACENCORE        // the chip package's base of CRACENCORE
+const CONTROL = 0x1000
+const FIFOLEVEL = 0x1004
+const KEY = 0x1010
+const STATUS = 0x1030
+const WARMUPPERIOD = 0x1034
+const SAMPLINGPERIOD = 0x1044
+const FIFO = 0x1080
+
+// CONTROL: ENABLE in bit 0, SOFTRST in bit 8, NB128BITBLOCKS in bits 16 to
+// 19 (the conditioning blocks) and BLENDINGMETHOD in bits 30 and 31 (0 is
+// concatenation).
+const CONTROL_ENABLE = 1
+const CONTROL_SOFTRST = 256
+const CONTROL_BLOCKS = 4 << 16
+
+// STATUS.STATE in bits 1 to 3: 4 is filling the FIFO, 5 is the error that
+// only a reset leaves.
+const STATE_ERROR = 5
+
+let SAMPLING: Int = nrf54_chip.RNG_SAMPLE_DIV        // the chip package's divider
+const WARMUP = 512
+
+// The words of the FIFO that become the conditioning key.
+const KEY_WORDS = 4
+
+// Reads of the generator before a request is given up.
+const WAIT_SPINS = 2000000
+
+// Whether the conditioning key has been written since the last reset of
+// the generator.
+var keyed = false
+
+// The holders of the module: the requests that wait for words, counted.
+var holds = 0
+
+// The loop's time at the last call of `expire`, in microseconds: the clock of the requests (the driver reads no timer of its own).
+var turn_now = 0
+
+// What the image prints (`stat`): the starts of the generator, the longest wait of a request of the `try_` calls from its first call to its words (the loop's turn is the
+// resolution: the generator's start-up and the turns around it), and the requests `expire` ended.
+var starts = 0
+var wait_max = 0
+var expired = 0
+
+// The time of the first call of the request of the `try_` calls that holds the module across turns of the caller's loop, -1 for none.
+var asked_at = -1
+
+// The microseconds a request of the `try_` calls may hold the module without its words being taken: the generator's start-up, and the time a
+// request that its caller dropped (a link that ended before its Encryption Start was served) leaves the module on.  `expire` ends it.
+const ASK_US = 200000
+
+// Reset the generator and start it with the vendor's configuration; the module's enable bit goes first.
+@no_alloc
+fn configure() [hw, mutate]
+    hw.mmio_write(CRACEN + CRACEN_ENABLE, 32, hw.mmio_read(CRACEN + CRACEN_ENABLE, 32) | CRACEN_RNG)
+    hw.mmio_write(CORE + CONTROL, 32, CONTROL_SOFTRST)
+    write_divider()
+    hw.mmio_write(CORE + WARMUPPERIOD, 32, WARMUP)
+    hw.mmio_write(CORE + CONTROL, 32, CONTROL_ENABLE | CONTROL_BLOCKS)
+    keyed = false
+
+// The generator and the module's enable bit off; the PKE and IKG bit is left as it is.  The registers of CRACENCORE answer only while the module is
+// enabled, and a write to one with the module off is a bus fault on the chip (the boot of an image that found the bit clear faulted at this write),
+// so the core is touched only when the bit says the module is on, and before the bit goes.
+@no_alloc
+fn suspend() [hw, mutate]
+    let en = hw.mmio_read(CRACEN + CRACEN_ENABLE, 32)
+    if (en & CRACEN_RNG) != 0
+        hw.mmio_write(CORE + CONTROL, 32, 0)
+        hw.mmio_write(CRACEN + CRACEN_ENABLE, 32, en & (0xFFFFFFFF ^ CRACEN_RNG))
+    keyed = false
+
+// The call of the image's boot: the module off.  A reset that leaves the chip's registers (a debugger's, a soft reset) keeps CRACEN.ENABLE of the program before.
+@no_alloc
+fn start() [hw, mutate]
+    holds = 0
+    asked_at = -1
+    suspend()
+
+// Take a hold: the first one enables the module and configures the generator.
+@no_alloc
+fn hold() [hw, mutate]
+    if holds == 0
+        configure()
+        starts = starts + 1
+    holds = holds + 1
+
+// Give a hold back: the last one switches the module off.  A release with no hold does nothing.
+@no_alloc
+fn release() [hw, mutate]
+    if holds == 0
+        return
+    holds = holds - 1
+    if holds == 0
+        suspend()
+
+// The holds taken.
+@no_alloc
+fn holders() -> Int
+    holds
+
+// Whether the generator has halted on an error.
+@no_alloc
+fn failed() -> Bool [hw]
+    ((hw.mmio_read(CORE + STATUS, 32) >>> 1) & 7) == STATE_ERROR
+
+// The words in the FIFO.
+@no_alloc
+fn level() -> Int [hw]
+    hw.mmio_read(CORE + FIFOLEVEL, 32)
+
+// Write the first words of the FIFO as the conditioning key.  False when the
+// FIFO does not hold them yet.
+@no_alloc
+fn set_key() -> Bool [hw, mutate]
+    if level() < KEY_WORDS
+        return false
+    for i in 0..KEY_WORDS
+        hw.mmio_write(CORE + KEY + 4 * i, 32, hw.mmio_read(CORE + FIFO, 32))
+    keyed = true
+    true
+
+// One step of a request that holds the module: a generator in the error state is reset, the conditioning key is written once the FIFO has its first words, and
+// the answer is whether the FIFO holds `n` words.
+@no_alloc
+fn step(n: Int) -> Bool [hw, mutate]
+    if failed()
+        configure()
+    else if not keyed
+        let _k = set_key()
+    else if level() >= n
+        return true
+    false
+
+// Wait, with the bound, until the FIFO holds `n` words; false when the generator did not produce them.  The caller holds the module.
+@no_alloc
+pub fn wait_words(n: Int) -> Bool [hw, mutate]
+    for _ in 0..WAIT_SPINS
+        if step(n)
+            return true
+    false
+
+// Whether a request of the `try_` calls has `n` words: the first call takes the hold, and the hold stays until `done`.
+@no_alloc
+fn ready(n: Int) -> Bool [hw, mutate]
+    if asked_at < 0
+        hold()
+        asked_at = turn_now
+    step(n)
+
+// The loop's time is `now`: a request of the `try_` calls that has waited more than `ASK_US` ends, its hold goes.  The caller's loop calls it first in each turn.
+@no_alloc
+fn expire(now: Int) [hw, mutate]
+    turn_now = now
+    if waited() > ASK_US
+        expired = expired + 1
+        asked_at = -1
+        release()
+
+// The request of the `try_` calls is served: its hold goes.
+@no_alloc
+fn done() [hw, mutate]
+    if asked_at >= 0
+        if turn_now - asked_at > wait_max
+            wait_max = turn_now - asked_at
+        asked_at = -1
+        release()
+
+// One step of a consumer that fails after a time of its own: 1 when the FIFO holds `n` words (the consumer reads them and calls `done`), 0 while they are not there, -1 when `now` is
+// more than `limit_us` after `t0`, the time of the consumer's own first call, and the hold is given back.
+@no_alloc
+fn request(n: Int, now: Int, t0: Int, limit_us: Int) -> Int [hw, mutate]
+    if ready(n)
+        return 1
+    if now - t0 > limit_us
+        asked_at = -1
+        release()
+        return 0 - 1
+    0
+
+// The counters: 0 the starts of the generator, 1 the longest wait of a request of the `try_` calls in microseconds, 2 the requests `expire` ended.
+@no_alloc
+fn stat(i: Int) -> Int
+    if i == 0
+        return starts
+    if i == 1
+        return wait_max
+    expired
+
+// The microseconds the request of the `try_` calls has waited at the loop's time of the last `expire`, 0 for none.
+@no_alloc
+fn waited() -> Int
+    if asked_at < 0
+        return 0
+    turn_now - asked_at
+
+// The next word of the FIFO.  Call it after `ready` or a wait answered true for
+// at least as many words as are taken.
+@no_alloc
+pub fn fifo_word() -> Int [hw]
+    hw.mmio_read(CORE + FIFO, 32)
+
+// Take three words of the FIFO as 12 octets for the diversifier and the IV of
+// the Encryption Start procedure, least significant octet of the first word
+// first.  False when the generator did not produce them within the bound.
+@no_alloc
+fn take12(var v: Vec[u8; 12]) -> Bool [hw, mutate]
+    hold()
+    let ok = wait_words(3)
+    if ok
+        read12(var v)
+    release()
+    ok
+
+@no_alloc
+fn read12(var v: Vec[u8; 12]) [hw]
+    for w in 0..3
+        let word = hw.mmio_read(CORE + FIFO, 32)
+        for k in 0..4
+            v[4 * w + k] = ((word >>> (8 * k)) & 0xFF) as u8
+
+// The same without waiting for the generator: false while the FIFO is short, with the module held until a call finds the words.  Ask again at each turn of the loop.
+@no_alloc
+fn try_take12(var v: Vec[u8; 12]) -> Bool [hw, mutate]
+    if not ready(3)
+        return false
+    read12(var v)
+    done()
+    true
+
+// Take eight words of the FIFO as 32 octets, in the order of `take12`: the private key of
+// LE Read Local P-256 Public Key.
+@no_alloc
+fn take32(var v: Vec[u8; 32]) -> Bool [hw, mutate]
+    hold()
+    let ok = wait_words(8)
+    if ok
+        read32(var v)
+    release()
+    ok
+
+@no_alloc
+fn read32(var v: Vec[u8; 32]) [hw]
+    for w in 0..8
+        let word = hw.mmio_read(CORE + FIFO, 32)
+        for k in 0..4
+            v[4 * w + k] = ((word >>> (8 * k)) & 0xFF) as u8
+
+// The same without waiting for the generator, as `try_take12`.
+@no_alloc
+fn try_take32(var v: Vec[u8; 32]) -> Bool [hw, mutate]
+    if not ready(8)
+        return false
+    read32(var v)
+    done()
+    true
+
+// Take two words of the FIFO as 8 octets, in the order of `take12`: the blinding factor of
+// the public key engine.  False when the generator did not produce them within the bound.
+@no_alloc
+fn take8(var v: Vec[u8; 8]) -> Bool [hw, mutate]
+    hold()
+    let ok = wait_words(2)
+    if ok
+        for w in 0..2
+            let word = hw.mmio_read(CORE + FIFO, 32)
+            for k in 0..4
+                v[4 * w + k] = ((word >>> (8 * k)) & 0xFF) as u8
+    release()
+    ok
+
+// ── Tests ───────────────────────────────────────────────────────────
+//
+// On a host the registers are cells the runtime keeps, so the enable bit and the count are what a test reads.
+
+// The generator's sample divider, and on the chips that have the register (the
+// nRF54L15: SWOFFTMRVAL at 0x40, which the vendor's drivers write 0) its switch-off
+// timer.  Both are facts of the chip's package (`nrf54_chip`).
+@no_alloc
+fn write_divider() [hw, mutate]
+    hw.mmio_write(CORE + SAMPLINGPERIOD, 32, SAMPLING)
+    if nrf54_chip.RNG_OFF_TIMER
+        hw.mmio_write(CORE + 0x1040, 32, 0)
+
+@test
+fn test_the_boot_call_leaves_the_module_off_whatever_the_program_before_left()
+    hw.mmio_write(CRACEN + CRACEN_ENABLE, 32, 7)
+    start()
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32), 5)
+    test.assert_eq(holders(), 0)
+
+@test
+fn test_the_first_hold_enables_the_module_and_the_last_release_disables_it()
+    start()
+    hold()
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32) & CRACEN_RNG, CRACEN_RNG)
+    test.assert_eq(hw.mmio_read(CORE + CONTROL, 32), CONTROL_ENABLE | CONTROL_BLOCKS)
+    hold()
+    test.assert_eq(holders(), 2)
+    release()
+    // One holder left: the module stays on.
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32) & CRACEN_RNG, CRACEN_RNG)
+    release()
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32) & CRACEN_RNG, 0)
+    test.assert_eq(hw.mmio_read(CORE + CONTROL, 32), 0)
+    test.assert_eq(holders(), 0)
+
+@test
+fn test_a_release_with_no_hold_changes_nothing()
+    start()
+    hw.mmio_write(CRACEN + CRACEN_ENABLE, 32, 4)
+    release()
+    test.assert_eq(holders(), 0)
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32), 4)
+
+@test
+fn test_the_hold_leaves_the_bit_of_the_public_key_engine_as_it_is()
+    start()
+    hw.mmio_write(CRACEN + CRACEN_ENABLE, 32, 4)
+    hold()
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32), 6)
+    release()
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32), 4)
+
+@test
+fn test_a_request_that_asks_every_turn_holds_once_until_it_is_served()
+    start()
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 0)
+    test.assert(not ready(3))
+    test.assert(not ready(3))
+    test.assert_eq(holders(), 1)
+    // The FIFO fills: the first words are the key, then the request's.
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 4)
+    test.assert(not ready(3))
+    test.assert(ready(3))
+    done()
+    test.assert_eq(holders(), 0)
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32) & CRACEN_RNG, 0)
+    // A second `done` is nothing.
+    done()
+    test.assert_eq(holders(), 0)
+
+@test
+fn test_a_wait_in_a_request_that_asks_every_turn_does_not_drop_its_hold()
+    start()
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 0)
+    test.assert(not ready(2))
+    // A blocking take inside the wait holds as well and gives only its own back.
+    hold()
+    release()
+    test.assert_eq(holders(), 1)
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32) & CRACEN_RNG, CRACEN_RNG)
+    done()
+    test.assert_eq(holders(), 0)
+
+@test
+fn test_a_request_nobody_serves_is_ended_after_its_time()
+    start()
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 0)
+    expire(1000)
+    test.assert(not ready(3))
+    // Within the time the hold stays, and the first call's time counts.
+    expire(1000 + ASK_US)
+    test.assert_eq(holders(), 1)
+    expire(1000 + ASK_US + 1)
+    test.assert_eq(holders(), 0)
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32) & CRACEN_RNG, 0)
+    // A new request after it holds again.
+    expire(5000000)
+    test.assert(not ready(3))
+    test.assert_eq(holders(), 1)
+    done()
+
+@test
+fn test_expire_with_no_request_changes_nothing()
+    start()
+    hold()
+    expire(100000000)
+    test.assert_eq(holders(), 1)
+    release()
+
+// A test double for the bus fault: the registers of CRACENCORE hold a sentinel, the module's enable word is clear, and a call that touches one changes it.
+
+fn sentinels_set() [hw, mutate]
+    hw.mmio_write(CORE + CONTROL, 32, 0x5A5A)
+    hw.mmio_write(CORE + SAMPLINGPERIOD, 32, 0x5A5A)
+    hw.mmio_write(CORE + WARMUPPERIOD, 32, 0x5A5A)
+    hw.mmio_write(CORE + KEY, 32, 0x5A5A)
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 0x5A5A)
+    hw.mmio_write(CORE + STATUS, 32, 0x5A5A)
+
+fn sentinels_kept() -> Bool [hw]
+    hw.mmio_read(CORE + CONTROL, 32) == 0x5A5A and hw.mmio_read(CORE + SAMPLINGPERIOD, 32) == 0x5A5A and hw.mmio_read(CORE + WARMUPPERIOD, 32) == 0x5A5A and hw.mmio_read(CORE + KEY, 32) == 0x5A5A and hw.mmio_read(CORE + FIFOLEVEL, 32) == 0x5A5A and hw.mmio_read(CORE + STATUS, 32) == 0x5A5A
+
+@test
+fn test_the_boot_call_touches_no_core_register_when_the_module_is_off()
+    hw.mmio_write(CRACEN + CRACEN_ENABLE, 32, 0)
+    sentinels_set()
+    start()
+    test.assert(sentinels_kept())
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32), 0)
+
+@test
+fn test_the_boot_call_stops_the_core_before_the_bit_when_a_program_before_left_it_on()
+    hw.mmio_write(CRACEN + CRACEN_ENABLE, 32, 2)
+    sentinels_set()
+    start()
+    test.assert_eq(hw.mmio_read(CORE + CONTROL, 32), 0)
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32), 0)
+
+@test
+fn test_the_calls_that_have_no_request_touch_no_core_register_when_the_module_is_off()
+    start()
+    hw.mmio_write(CRACEN + CRACEN_ENABLE, 32, 0)
+    sentinels_set()
+    release()
+    done()
+    expire(100000000)
+    test.assert_eq(waited(), 0)
+    test.assert_eq(holders(), 0)
+    suspend()
+    test.assert(sentinels_kept())
+
+@test
+fn test_the_module_is_enabled_before_the_first_core_register_is_written()
+    start()
+    hw.mmio_write(CRACEN + CRACEN_ENABLE, 32, 0)
+    sentinels_set()
+    hold()
+    // The enable word was written before the core: the sentinel of the sampling period is gone, and so is the module's off state.
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32) & CRACEN_RNG, CRACEN_RNG)
+    test.assert_eq(hw.mmio_read(CORE + SAMPLINGPERIOD, 32), SAMPLING)
+    release()
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32) & CRACEN_RNG, 0)
+
+@test
+fn test_a_consumer_with_a_time_of_its_own_gets_its_words_or_gives_up_after_it()
+    start()
+    hw.mmio_write(CORE + STATUS, 32, 0)
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 0)
+    // The first asks find the FIFO short; the consumer's own clock runs from its first call, whatever the loop's.
+    test.assert_eq(request(2, 1000, 1000, 100000), 0)
+    test.assert_eq(request(2, 1000 + 100000, 1000, 100000), 0)
+    test.assert_eq(holders(), 1)
+    test.assert_eq(request(2, 1000 + 100001, 1000, 100000), 0 - 1)
+    test.assert_eq(holders(), 0)
+    test.assert_eq(hw.mmio_read(CRACEN + CRACEN_ENABLE, 32) & CRACEN_RNG, 0)
+    // With the words there it succeeds and the consumer gives the hold back.
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 4)
+    test.assert_eq(request(2, 5000000, 5000000, 100000), 0)
+    test.assert_eq(request(2, 5000100, 5000000, 100000), 1)
+    done()
+    test.assert_eq(holders(), 0)
+
+@test
+fn test_a_consumer_that_asks_after_another_was_served_starts_the_generator_again()
+    start()
+    hw.mmio_write(CORE + STATUS, 32, 0)
+    let s0 = stat(0)
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 0)
+    test.assert(not ready(3))
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 4)
+    test.assert(not ready(3))
+    test.assert(ready(3))
+    done()
+    test.assert_eq(stat(0), s0 + 1)
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 0)
+    test.assert(not ready(8))
+    test.assert_eq(stat(0), s0 + 2)
+    done()
+
+@test
+fn test_a_loop_that_never_calls_expire_still_ends_a_consumers_request_by_its_own_clock()
+    start()
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 0)
+    test.assert_eq(request(2, 0, 0, 100), 0)
+    test.assert_eq(request(2, 500, 0, 100), 0 - 1)
+    test.assert_eq(holders(), 0)
+
+@test
+fn test_the_counters_give_the_starts_the_longest_wait_and_the_requests_expire_ended()
+    start()
+    hw.mmio_write(CORE + STATUS, 32, 0)
+    let s0 = stat(0)
+    let e0 = stat(2)
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 0)
+    expire(1000)
+    test.assert(not ready(3))
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 4)
+    expire(1400)
+    test.assert(not ready(3))
+    expire(1700)
+    test.assert(ready(3))
+    done()
+    test.assert_eq(stat(0), s0 + 1)
+    test.assert(stat(1) >= 700)
+    hw.mmio_write(CORE + FIFOLEVEL, 32, 0)
+    expire(5000)
+    test.assert(not ready(3))
+    expire(5000 + ASK_US + 1)
+    test.assert_eq(stat(2), e0 + 1)
+    test.assert_eq(holders(), 0)

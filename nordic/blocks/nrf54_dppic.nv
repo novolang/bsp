@@ -1,0 +1,132 @@
+// nrf54_dppic — the distributed programmable peripheral interconnect of
+// Nordic's nRF54L chips: the DPPI controllers, the PPI bridges between
+// power domains, and the TIMER that measures between them.
+//
+// A DPPI channel carries a pulse from a peripheral's event to the tasks
+// that subscribe to it.  A peripheral connects to a channel with its
+// PUBLISH_<event> register (to publish the event) and its
+// SUBSCRIBE_<task> register (to run the task on a pulse); both hold the
+// channel in bits 0 to 7 (CHIDX) and the enable in bit 31 (EN).  A
+// channel is live once the controller's CHENSET has its bit set.
+//
+// The channels are local to a power domain (nRF54LM20A Product
+// Specification, Event system): DPPIC00 (MCU, 16 channels), DPPIC10
+// (RADIO, 24), DPPIC20 (PERI, 16) and DPPIC30 (LP, 4).  A PPI bridge
+// carries a subset of them across: PPIB11 (RADIO) is wired to PPIB21
+// (PERI), channels 0 to 15.  A bridge channel is one-way.  On the side
+// that sends, the bridge subscribes to the local DPPI channel
+// (SUBSCRIBE_SEND[n]); on the side that receives, it publishes to the
+// local DPPI channel (PUBLISH_RECEIVE[n]).  The two sides must use
+// different roles for the same index.  Erratum 26 (a PPIB between
+// domains uses the wrong security attribution): a bridge channel n must
+// use DPPI channel n on both sides, so each helper below takes one
+// channel number for the bridge and the two DPPI channels it joins.
+//
+// A signal crossing a bridge takes a handshake; one that arrives before
+// the previous has been taken is lost and sets bit n of OVERFLOW.SEND on
+// the sending side.  An event crossing within one domain takes two
+// cycles of the domain's clock (HCLKCORE in MCU, 32 MHz in RADIO, 16 MHz
+// in PERI and LP).
+//
+// `Nrf54Timer` is the TIMER peripheral in 32-bit timer mode, here for
+// timestamps: its CAPTURE tasks, subscribed to DPPI channels, copy the
+// counter to CC[n] when an event arrives.  TIMER10 of the RADIO domain
+// counts at 32 MHz with PRESCALER 0, a resolution of 31.25 ns.
+
+pub peripheral type Nrf54Dppic
+    register CHEN at 0x500 : u32
+    register CHENSET at 0x504 : u32
+    register CHENCLR at 0x508 : u32
+
+pub peripheral type Nrf54Ppib
+    register SUBSCRIBE_SEND[32] at 0x80 stride 4 : u32
+    register PUBLISH_RECEIVE[32] at 0x180 stride 4 : u32
+    register OVERFLOW_SEND at 0x400 : u32
+
+pub peripheral type Nrf54Timer
+    register TASKS_START at 0x0 : u32
+    register TASKS_STOP at 0x4 : u32
+    register TASKS_CLEAR at 0xC : u32
+    register TASKS_CAPTURE[8] at 0x40 stride 4 : u32
+    register SUBSCRIBE_START at 0x80 : u32
+    register SUBSCRIBE_CLEAR at 0x8C : u32
+    register SUBSCRIBE_CAPTURE[8] at 0xC0 stride 4 : u32
+    register MODE at 0x504 : u32
+    register BITMODE at 0x508 : u32
+    register PRESCALER at 0x510 : u32
+    register CC[8] at 0x540 stride 4 : u32
+
+// The value of a PUBLISH or SUBSCRIBE register: the channel and EN.
+@no_alloc
+pub fn dppi_link(ch: Int) -> Int
+    int.shl(1, 31) | ch
+
+impl Nrf54Dppic
+    // Enables channel `ch`.
+    @no_alloc
+    fn enable(self, ch: Int) [hw]
+        self.chenset_write(int.shl(1, ch))
+
+    // Disables channel `ch`.
+    @no_alloc
+    fn disable(self, ch: Int) [hw]
+        self.chenclr_write(int.shl(1, ch))
+
+impl Nrf54Ppib
+    // Makes channel `ch` of this bridge a sender of DPPI channel `ch`
+    // of this side's domain.
+    @no_alloc
+    fn send(self, ch: Int) [hw]
+        self.subscribe_send_write(ch, dppi_link(ch))
+
+    // Makes channel `ch` of this bridge a receiver that publishes to
+    // DPPI channel `ch` of this side's domain.
+    @no_alloc
+    fn receive(self, ch: Int) [hw]
+        self.publish_receive_write(ch, dppi_link(ch))
+
+    // Which send channels dropped a signal; bit n for channel n.
+    @no_alloc
+    fn overflowed(self) -> Int [hw]
+        self.overflow_send_read()
+
+    // Clears the overflow flags.
+    @no_alloc
+    fn clear_overflow(self) [hw]
+        self.overflow_send_write(0)
+
+impl Nrf54Timer
+    // The timer as a free-running 32-bit counter from the peripheral
+    // clock divided by 2^`prescaler`, stopped and cleared.  The mode
+    // (0 = timer), width and prescaler change only while it is stopped.
+    @no_alloc
+    fn init(self, prescaler: Int) [hw]
+        self.tasks_stop_write(1)
+        self.mode_write(0)
+        self.bitmode_write(3)
+        self.prescaler_write(prescaler)
+        self.tasks_clear_write(1)
+
+    @no_alloc
+    fn start(self) [hw]
+        self.tasks_start_write(1)
+
+    @no_alloc
+    fn clear(self) [hw]
+        self.tasks_clear_write(1)
+
+    // Copies the counter to CC[n] now and answers it.
+    @no_alloc
+    fn now(self, n: Int) -> Int [hw]
+        self.tasks_capture_write(n, 1)
+        self.cc_read(n) & 0xFFFFFFFF
+
+    // Makes CC[n] capture the counter when DPPI channel `ch` pulses.
+    @no_alloc
+    fn capture_on(self, n: Int, ch: Int) [hw]
+        self.subscribe_capture_write(n, dppi_link(ch))
+
+    // The value CC[n] holds.
+    @no_alloc
+    fn value(self, n: Int) -> Int [hw]
+        self.cc_read(n) & 0xFFFFFFFF

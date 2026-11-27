@@ -1,0 +1,272 @@
+// nor_mx25r_tests — the rules of nor_mx25r.nv on the host, over a
+// simulated MX25R6435F: a window of its first 64 KB that erases in 4 KB
+// sectors, programs a 256-byte page at a time with the part's wrap-around
+// inside the page, and only clears bits on a program.  The simulated part
+// is a bus (`NorBus`), the same trait the nRF52840's QSPI driver
+// implements, so every line of the rules runs here; tests/qspi_host.sh
+// builds this file into one with the rules and counts their lines.
+//
+// The part answers what the test tells it to through `sim_ctl`: the identity
+// it reports, and the numbers of the load, the store and the erase that
+// fail, and whether the next store flips a bit, which is how a program
+// that does not read back is made.
+
+use std.test
+use nor_mx25r
+
+// The part's window and what it keeps count of, as slots of `sim_ctl`.
+const WINDOW = 65536
+const C_ID = 0
+const C_LOADS = 1
+const C_STORES = 2
+const C_ERASES = 3
+const C_FAIL_LOAD = 4
+const C_FAIL_STORE = 5
+const C_FAIL_ERASE = 6
+const C_FLIP = 7
+const C_WRAPS = 8
+
+// The part's bytes, its staging buffer and its counters live at module
+// level: the bus is a value, copied into every call, and the bytes a
+// call writes are the next call's.
+var sim_mem: [Int] = []
+var sim_stage: [Int] = []
+var sim_ctl: [Int] = []
+
+@value
+struct Sim
+    id: Int
+
+// A fresh part: erased, the identity of the series, no counts, no fault.
+fn new_sim() -> Sim [mutate]
+    sim_mem = []
+    for _i in 0..WINDOW
+        list.push(sim_mem, 255)
+    sim_stage = []
+    for _i in 0..NOR_STAGE
+        list.push(sim_stage, 0)
+    sim_ctl = []
+    for _i in 0..9
+        list.push(sim_ctl, 0)
+    sim_ctl[C_ID] = NOR_ID
+    Sim { id: 0 }
+
+// Counts a call in slot `c`; whether it is the one the test made fail.
+fn counted(c: Int, fail: Int) -> Bool [mutate]
+    sim_ctl[c] = sim_ctl[c] + 1
+    sim_ctl[fail] != 0 and sim_ctl[c] == sim_ctl[fail]
+
+impl NorBus[mutate] for Sim
+    fn rdid(self) -> Int [mutate]
+        sim_ctl[C_ID]
+
+    fn load(self, addr: Int, n: Int) -> Bool [mutate]
+        if counted(C_LOADS, C_FAIL_LOAD)
+            return false
+        for i in 0..n
+            sim_stage[i] = sim_mem[addr + i]
+        true
+
+    fn store(self, addr: Int, n: Int) -> Bool [mutate]
+        if counted(C_STORES, C_FAIL_STORE)
+            return false
+        // A program that runs past its page wraps inside it; the rules
+        // are meant never to ask for one.
+        let wraps = if addr % NOR_PAGE + n > NOR_PAGE then 1 else 0
+        sim_ctl[C_WRAPS] = sim_ctl[C_WRAPS] + wraps
+        for i in 0..n
+            var v = sim_stage[i]
+            if sim_ctl[C_FLIP] != 0
+                v = v ^ 1
+            sim_mem[addr + i] = sim_mem[addr + i] & v
+        true
+
+    fn erase_sector(self, addr: Int) -> Bool [mutate]
+        if counted(C_ERASES, C_FAIL_ERASE)
+            return false
+        for i in 0..NOR_SECTOR
+            sim_mem[addr + i] = 255
+        true
+
+    fn stage_get(self, i: Int) -> Int [mutate]
+        sim_stage[i]
+
+    fn stage_set(self, i: Int, v: Int) [mutate]
+        sim_stage[i] = v & 255
+
+// A buffer of `n` bytes, byte i being `seed + i`, cut to a byte.
+fn bytes(n: Int, seed: Int) -> Vec[u8; 512]
+    var v: Vec[u8; 512] = Vec.new()
+    for i in 0..n
+        let _ = v.push(((seed + i) & 255) as u8)
+    v
+
+// The region the tests use: eight sectors from 0x1000.
+const BASE = 0x1000
+const SIZE = 0x8000
+
+@test
+fn test_the_identity_is_the_series() [mutate]
+    let sim = new_sim()
+    test.assert_true(nor_mx25r.nor_check_id(sim), "C2 28 17 is accepted")
+    sim_ctl[C_ID] = 0xC22016
+    test.assert_true(not nor_mx25r.nor_check_id(sim), "another part is refused")
+
+@test
+fn test_a_region_is_whole_sectors_inside_the_part() [mutate]
+    test.assert_true(nor_mx25r.nor_region_ok(BASE, SIZE), "sector aligned")
+    test.assert_true(nor_mx25r.nor_region_ok(0, NOR_BYTES), "the whole part")
+    test.assert_true(not nor_mx25r.nor_region_ok(BASE + 4, SIZE), "start inside a sector")
+    test.assert_true(not nor_mx25r.nor_region_ok(BASE, SIZE + 4), "end inside a sector")
+    test.assert_true(not nor_mx25r.nor_region_ok(BASE, 0), "no bytes")
+    test.assert_true(not nor_mx25r.nor_region_ok(0 - NOR_SECTOR, SIZE), "before the part")
+    test.assert_true(not nor_mx25r.nor_region_ok(NOR_BYTES - NOR_SECTOR, 2 * NOR_SECTOR), "past the part")
+    test.assert_eq(nor_mx25r.nor_block_count(BASE, SIZE), 8)
+    test.assert_eq(nor_mx25r.nor_block_count(BASE + 4, SIZE), 0)
+    test.assert_true(nor_mx25r.nor_holds(BASE, SIZE, BASE, SIZE), "the region's every byte")
+    test.assert_true(not nor_mx25r.nor_holds(BASE, SIZE, BASE - 4, 8), "straddling the start")
+    test.assert_true(not nor_mx25r.nor_holds(BASE, SIZE, BASE + SIZE - 4, 8), "straddling the end")
+    test.assert_true(not nor_mx25r.nor_holds(BASE, SIZE, BASE, 0 - 1), "a negative length")
+    test.assert_true(not nor_mx25r.nor_holds(BASE + 4, SIZE, BASE + 4, 4), "a region that holds nothing")
+    test.assert_eq(nor_mx25r.nor_block_addr(BASE, SIZE, 0), BASE)
+    test.assert_eq(nor_mx25r.nor_block_addr(BASE, SIZE, 7), BASE + 7 * NOR_SECTOR)
+    test.assert_eq(nor_mx25r.nor_block_addr(BASE, SIZE, 8), 0 - 1)
+    test.assert_eq(nor_mx25r.nor_block_addr(BASE, SIZE, 0 - 1), 0 - 1)
+
+@test
+fn test_an_erase_is_whole_sector() [mutate]
+    let sim = new_sim()
+    var src = bytes(8, 0)
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE, var src), NOR_OK)
+    test.assert_eq(nor_mx25r.nor_erase(sim, BASE, SIZE, BASE), NOR_OK)
+    test.assert_eq(sim_mem[BASE], 255)
+    test.assert_eq(sim_mem[BASE + 7], 255)
+    test.assert_eq(nor_mx25r.nor_erase(sim, BASE, SIZE, BASE + 4), NOR_MISALIGNED)
+    test.assert_eq(nor_mx25r.nor_erase(sim, BASE, SIZE, 0), NOR_OUTSIDE)
+    test.assert_eq(nor_mx25r.nor_erase(sim, BASE, SIZE, BASE + SIZE), NOR_OUTSIDE)
+    sim_ctl[C_FAIL_ERASE] = sim_ctl[C_ERASES] + 1
+    test.assert_eq(nor_mx25r.nor_erase(sim, BASE, SIZE, BASE), NOR_FAILED)
+
+@test
+fn test_a_write_reads_back_and_only_clears_bits() [mutate]
+    let sim = new_sim()
+    var a = bytes(16, 0x10)
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE + 32, var a), NOR_OK)
+    test.assert_eq(sim_mem[BASE + 32], 0x10)
+    test.assert_eq(sim_mem[BASE + 47], 0x1F)
+    // A second write that clears more bits of the same bytes is allowed.
+    var b = bytes(16, 0x10)
+    for i in 0..16
+        b[i] = (b[i] as Int & 0x0F) as u8
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE + 32, var b), NOR_OK)
+    test.assert_eq(sim_mem[BASE + 32], 0x00)
+    // One that sets a bit is refused, and nothing is programmed: the first
+    // word is a legal clear and stays as it was.
+    var c = bytes(8, 0)
+    c[0] = 0 as u8
+    c[4] = 0xF0 as u8
+    let stores = sim_ctl[C_STORES]
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE + 32, var c), NOR_SETS_BITS)
+    test.assert_eq(sim_ctl[C_STORES], stores)
+    test.assert_eq(sim_mem[BASE + 36], 0x04 & 0x0F)
+
+@test
+fn test_a_write_is_refused_outside_the_region_or_off_the_words() [mutate]
+    let sim = new_sim()
+    var a = bytes(8, 0)
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE - 4, var a), NOR_OUTSIDE)
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE + SIZE - 4, var a), NOR_OUTSIDE)
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE + 2, var a), NOR_MISALIGNED)
+    var odd = bytes(6, 0)
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE, var odd), NOR_MISALIGNED)
+    test.assert_eq(sim_ctl[C_STORES], 0)
+
+@test
+fn test_a_write_across_a_page_boundary_never_wraps() [mutate]
+    let sim = new_sim()
+    // 16 bytes that start 8 before the end of a page: two programs.
+    var a = bytes(16, 0x40)
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE + 248, var a), NOR_OK)
+    test.assert_eq(sim_ctl[C_STORES], 2)
+    test.assert_eq(sim_ctl[C_WRAPS], 0)
+    test.assert_eq(sim_mem[BASE + 248], 0x40)
+    test.assert_eq(sim_mem[BASE + 256], 0x48)
+    test.assert_eq(sim_mem[BASE + 263], 0x4F)
+    // 512 bytes from a page start: two whole pages, and the loads of each
+    // pass are cut at the stage's 256 bytes.
+    var big = bytes(512, 0)
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE + SIZE - 512, var big), NOR_OK)
+    test.assert_eq(sim_mem[BASE + SIZE - 1], 255)
+    test.assert_eq(sim_ctl[C_WRAPS], 0)
+
+@test
+fn test_a_part_that_fails_fails_the_write() [mutate]
+    let sim = new_sim()
+    var a = bytes(16, 0)
+    // The first load, of the bits' check.
+    sim_ctl[C_FAIL_LOAD] = sim_ctl[C_LOADS] + 1
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE, var a), NOR_FAILED)
+    // The store.
+    sim_ctl[C_FAIL_LOAD] = 0
+    sim_ctl[C_FAIL_STORE] = sim_ctl[C_STORES] + 1
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE, var a), NOR_FAILED)
+    // The load of the read back, the third of the write.
+    sim_ctl[C_FAIL_STORE] = 0
+    sim_ctl[C_FAIL_LOAD] = sim_ctl[C_LOADS] + 2
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE, var a), NOR_FAILED)
+    // A store that flips a bit does not read back as written.
+    sim_ctl[C_FAIL_LOAD] = 0
+    sim_ctl[C_FLIP] = 1
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE + 4096, SIZE, BASE + 4096, var a), NOR_FAILED)
+
+@test
+fn test_a_read_answers_the_bytes_or_nothing() [mutate]
+    let sim = new_sim()
+    var a = bytes(512, 0)
+    test.assert_eq(nor_mx25r.nor_erase(sim, BASE, SIZE, BASE), NOR_OK)
+    test.assert_eq(nor_mx25r.nor_write(sim, BASE, SIZE, BASE, var a), NOR_OK)
+    var dst: Vec[u8; 512] = Vec.new()
+    test.assert_eq(nor_mx25r.nor_read(sim, BASE, SIZE, BASE, 512, var dst), NOR_OK)
+    test.assert_eq(dst.len(), 512)
+    test.assert_eq(dst[0] as Int, 0)
+    test.assert_eq(dst[255] as Int, 255)
+    test.assert_eq(dst[256] as Int, 0)
+    test.assert_eq(dst[511] as Int, 255)
+    test.assert_eq(nor_mx25r.nor_read(sim, BASE, SIZE, BASE, 513, var dst), NOR_OUTSIDE)
+    test.assert_eq(dst.len(), 0)
+    test.assert_eq(nor_mx25r.nor_read(sim, BASE, SIZE, BASE - 4, 8, var dst), NOR_OUTSIDE)
+    test.assert_eq(nor_mx25r.nor_read(sim, BASE, SIZE, BASE + 1, 8, var dst), NOR_MISALIGNED)
+    test.assert_eq(nor_mx25r.nor_read(sim, BASE, SIZE, BASE, 6, var dst), NOR_MISALIGNED)
+    // The second stage's load fails: nothing is answered.
+    sim_ctl[C_FAIL_LOAD] = sim_ctl[C_LOADS] + 2
+    test.assert_eq(nor_mx25r.nor_read(sim, BASE, SIZE, BASE, 512, var dst), NOR_FAILED)
+    test.assert_eq(dst.len(), 0)
+
+@test
+fn test_a_block_is_a_sector_of_the_region() [mutate]
+    let sim = new_sim()
+    var a = bytes(512, 7)
+    test.assert_true(nor_mx25r.nor_write_block(sim, BASE, SIZE, 2, var a), "written")
+    var dst: Vec[u8; 512] = Vec.new()
+    test.assert_true(nor_mx25r.nor_read_block(sim, BASE, SIZE, 2, var dst), "read back")
+    test.assert_eq(dst[0] as Int, 7)
+    test.assert_eq(dst[511] as Int, (7 + 511) & 255)
+    // The write erased first, so a second one over it does not set bits.
+    var b = bytes(512, 200)
+    test.assert_true(nor_mx25r.nor_write_block(sim, BASE, SIZE, 2, var b), "rewritten")
+    test.assert_true(nor_mx25r.nor_read_block(sim, BASE, SIZE, 2, var dst), "read again")
+    test.assert_eq(dst[0] as Int, 200)
+    // The sector's other bytes belong to no block and are erased too.
+    test.assert_true(nor_mx25r.nor_erase_block(sim, BASE, SIZE, 2), "erased")
+    test.assert_true(nor_mx25r.nor_read_block(sim, BASE, SIZE, 2, var dst), "read erased")
+    test.assert_eq(dst[100] as Int, 255)
+    // A block the region does not have.
+    test.assert_true(not nor_mx25r.nor_read_block(sim, BASE, SIZE, 8, var dst), "no block 8")
+    test.assert_eq(dst.len(), 0)
+    test.assert_true(not nor_mx25r.nor_write_block(sim, BASE, SIZE, 8, var a), "no write to block 8")
+    test.assert_true(not nor_mx25r.nor_erase_block(sim, BASE, SIZE, 0 - 1), "no erase of block -1")
+    // A source that is not whole words, an erase that fails.
+    var odd = bytes(6, 0)
+    test.assert_true(not nor_mx25r.nor_write_block(sim, BASE, SIZE, 1, var odd), "a source of six bytes")
+    sim_ctl[C_FAIL_ERASE] = sim_ctl[C_ERASES] + 1
+    test.assert_true(not nor_mx25r.nor_write_block(sim, BASE, SIZE, 1, var a), "an erase that fails")

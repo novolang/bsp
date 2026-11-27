@@ -1,0 +1,591 @@
+// startup.nv — the runtime of an nRF54L application core in Novo: the
+// boot, SystemInit and the hooks.
+//
+// `@reset` marks the Reset_Handler.  The compiler emits the Cortex-M boot
+// sequence from it: copy .data from flash to RAM, zero .bss, call
+// SystemInit (the `@system_init` function below), then main.  The
+// compiler also emits Default_Handler, which waits with `wfe`, and a weak
+// alias of it for every handler the table below names; a strong handler
+// (an `@isr`, the arch port's SVC, PendSV and SysTick) takes its slot.
+//
+// The vector table sits at the start of the RRAM, where the application
+// core reads its initial stack pointer and reset address after reset.
+// Its core slots are the Cortex-M layout; its interrupt slots are the
+// `irq` lines of the board being built, so a line the board does not
+// declare is a reserved slot, and an `@isr` name it does not declare is
+// refused.
+//
+// The hooks are one impl of ChipRuntime: the console, over the UARTE
+// driver nrf54_uarte in orbit/bsp/nordic/blocks/, and the clock sources.
+// A board reaches the driver through the directories its manifest names
+// under `[bsp] blocks`.  The board gives the runtime its UARTE as the
+// field of `Nrf54Runtime`, which its src/bsp.nv builds in a
+// `@chip_runtime` function.  The core runs in the Secure state and the
+// SPU is left as reset leaves it, so every instance is the peripheral's
+// secure alias (0x5xxx_xxxx).  The family has no C.
+
+use nrf54_chip
+use nrf54_uarte
+use nrf54_grtc
+use nrf54_grtc_sleep
+
+@reset
+fn reset_handler()
+    pass
+
+vector_table cortex_m at 0x00000000
+    initial_stack_pointer _estack
+    reset                 Reset_Handler
+    nmi                   NMI_Handler
+    hard_fault            HardFault_Handler
+    mem_manage            MemManage_Handler
+    bus_fault             BusFault_Handler
+    usage_fault           UsageFault_Handler
+    svc                   SVC_Handler
+    debug_monitor         DebugMon_Handler
+    pendsv                PendSV_Handler
+    systick               SysTick_Handler
+    irqs from bsp.nrf54lm20a
+
+// ── SystemInit ───────────────────────────────────────────────────────
+//
+// What it does, in the order of Nordic's own SystemInit for the nRF54L
+// series (nrfx, bsp/stable/mdk/system_nrf54l.c, read at nrfx revision
+// 69865c20d of the sdk-hal_nordic module of NCS v3.4.1):
+//
+//   - the CPU clock at 128 MHz: OSCILLATORS.PLL.FREQ.  The part starts
+//     at 64 MHz and the register keeps its value across a reset that
+//     leaves the clocks running, so SystemInit writes it only when it
+//     reads otherwise.  The Product Specification asks for the frequency
+//     to be set before any peripheral that uses the high-frequency clock
+//     is enabled and never changed on a running system; this is the
+//     first thing SystemInit does.  The board's declaration gives the
+//     clock as 128 MHz;
+//   - a dummy read of KMU.STATUS, which starts the key management
+//     unit's boot preparation so that it runs while the rest of this
+//     function does, and a wait for it at the end, on the chips whose
+//     package says `KMU_WAIT` (the nRF54LM20A: Nordic's
+//     SystemInit does it for that chip and not for the nRF54L15);
+//   - erratum 37 (current consumption after a pin reset or power cycle):
+//     the write of 1 to TAD + 0x40C that the Rev 1 errata sheet names.
+//     It is made on every boot; the 40 CPU cycles the erratum asks for
+//     before System OFF are not needed because this runtime never
+//     enters System OFF;
+//   - the main voltage regulator: VREGMAIN.DCDCEN is written 1 for the
+//     DC/DC converter and 0 for the LDO, by the manifest's `[power] dcdc`
+//     or, with no key, by the board's `power_dcdc_default` (true on the
+//     nRF54LM20 DK).  The enable survives a soft reset and a reset from
+//     the debug port, and a pin reset or a power cycle clears it, so
+//     SystemInit writes the value on every boot.  The Controller on the
+//     nRF54LM20 DK with the converter on took 29 of 29 CONNECT_INDs as
+//     advertiser and kept T_IFS inside 150 +/- 2 us on LE 1M, LE 2M and
+//     LE Coded (docs/embedded/power.md);
+//   - the debug-access signals of the TAMPC, written open (below);
+//   - the factory trim: each FICR.TRIMCNF entry's value written to the
+//     address the entry names, until an entry reads 0xFFFFFFFF or 0;
+//   - on the chips whose package says `L15_SYSINIT`, the steps
+//     Nordic's SystemInit adds for the nRF54L15 (`nrf54l15_sysinit`);
+//   - why the chip reset, from RESET.RESETREAS: bit 0 RESETPIN, bits 1
+//     and 2 the two watchdogs, bits 3 and 6 a soft reset (CTRL-AP or
+//     SREQ); none set is a power-on or brown-out reset.  The bits stay
+//     set until written with 1, so every bit read is cleared;
+//   - the instruction cache on the code bus, which the CPU executes
+//     RRAM through;
+//   - the load capacitance of the 32 MHz and the 32.768 kHz crystals,
+//     from the factory trim words in FICR (the DK's values: 15 pF and
+//     17 pF, the figures of the Zephyr board description);
+//   - the glitch detector off, as Nordic's SystemInit leaves it, and the
+//     floating-point unit's access.
+//
+// Errata 31, 32 and 40, whose workaround Nordic's SystemInit applies to
+// revision 1 of the nRF54L15, do not apply to the nRF54LM20A.
+//
+// The addresses of the blocks that differ between the chips (KMU, GLITCHDET,
+// TAMPC) and the two switches above are facts of the chip's package, read from
+// its module `nrf54_chip` (the package's `chip/nrf54_chip.nv`, listed first in
+// its manifest's `blocks`); tests/build/test_nrf54_chip_facts.sh holds them
+// against the peripherals the chip package's `src/chip.nv` declares from the SVD.
+//
+// Constraints that hold for the rest of the runtime:
+//
+//   - the RRAM controller is left in its reset low-power mode.
+//     Nordic's SystemInit sets POWER.LOWPOWERCONFIG.MODE to power-off
+//     during System ON idle, for lower current; this runtime does not;
+//   - the starts that faulted the core on the bench in October 2026,
+//     at 128 MHz and at 64 MHz alike, came from the download and not
+//     from this function: probe-rs 0.32.0 with double-buffered flash
+//     writes (its issue 3775) leaves a few words of the RRAM different
+//     from the image.  With the download made as `novo flash` makes it
+//     (--verify --disable-double-buffering), 50 of 50 starts of the
+//     Controller after a fresh download at 128 MHz, with the clock
+//     switched from 64 MHz in SystemInit each time, did not fault
+//     (orbit/ble/autopts/controller/nrf54_start_check.sh).
+//   - erratum 39 (the device can behave erratically after XOSTART):
+//     the PLL is started before the crystal, and `clock_hf_start` does
+//     so;
+//   - erratum 20 (a RADIO payload is not transmitted when the CPU and
+//     the MCU-domain peripherals sleep as the RADIO starts): POWER's
+//     constant-latency task must run before the RADIO's TXEN or RXEN,
+//     and the low-power task after the RADIO is disabled;
+//   - erratum 63 (a soft reset may not fully reset the device): the
+//     constant-latency task must run before AIRCR.SYSRESETREQ.
+
+// FICR (global alias): the trim table, 64 entries of an address and a
+// value 8 bytes apart, and the two crystal trim words.
+let FICR_TRIMCNF_ADDR = 0x00FFC400
+let FICR_TRIMCNF_COUNT = 64
+let FICR_XOSC32MTRIM = 0x00FFC620
+let FICR_XOSC32KTRIM = 0x00FFC624
+
+// OSCILLATORS (secure alias).
+let OSC_XOSC32M_INTCAP = 0x5012071C
+let OSC_PLL_FREQ = 0x50120800
+let OSC_PLL_CURRENTFREQ = 0x50120804
+let OSC_XOSC32KI_INTCAP = 0x50120904
+let PLL_FREQ_64M = 3
+let PLL_FREQ_128M = 1
+
+// CLOCK, POWER and RESET share 0x5010E000.
+let CLOCK = 0x5010E000
+let RESET_RESETREAS = 0x5010E600
+
+// ICACHE.ENABLE and the TAD word of erratum 37.  KMU.STATUS, GLITCHDET.CONFIG
+// and the TAMPC's registers are the chip package's (`nrf54_chip`).
+let ICACHE_ENABLE = 0xE0082404
+let TAD_ERRATUM_37 = 0x5005340C
+
+// REGULATORS (secure alias): VREGMAIN.DCDCEN, bit 0 the DC/DC converter.
+let VREGMAIN_DCDCEN = 0x50120600
+
+// The TAMPC's CTRL registers (secure alias; `nrf54_chip.TAMPC_*`): the five debug-access
+// signals the boot leaves closed: DBGEN, NIDEN, SPIDEN and SPNIDEN of
+// the application domain, and DBGEN of access port 0.  WDT30 is the
+// watchdog that resets the chip when a signal is found locked open.
+let WDT30_TASKS_START = 0x50108000
+let WDT30_CRV = 0x50108504
+let WDT30_CONFIG = 0x5010850C
+// A CTRL register: VALUE bit 0, LOCK bit 1, WRITEPROTECTION bits 4 to 7,
+// KEY bits 16 to 31.  The key 0x50FA goes with every write.
+let TAMPC_CLEAR_WRITEPROTECTION = 0x50FA00F0
+let TAMPC_OPEN = 0x50FA0001
+
+// The words of Nordic's SystemInit for the nRF54L15 that the nRF54LM20A has
+// no use for (system_nrf54l.c, nrf54l_erratas.h).  FICR 0x00FFC340 holds the
+// part code of the family (0x1C is the nRF54L15) and 0x00FFC344 the revision.
+let FICR_PART_CODE = 0x00FFC340
+let FICR_PART_REVISION = 0x00FFC344
+let PART_CODE_L15 = 0x1C
+let OSC_ES_CONFIG = 0x50120440
+let OSC_ERRATUM_32 = 0x50120640
+let OSC_ERRATUM_31_A = 0x50120624
+let OSC_ERRATUM_31_B = 0x5012063C
+let FICR_ERRATUM_32_KEY = 0x00FFC334
+let RADIO_ERRATUM_40 = 0x5008A7AC
+
+// RESET.RESETREAS bits.
+let RESETREAS_RESETPIN = 1
+let RESETREAS_WATCHDOGS = 6
+let RESETREAS_SOFT = 72
+
+// The reason SystemInit read from RESETREAS: 0 other, 1 power-on, 2
+// the reset pin, 3 a watchdog, 4 software.
+var nrf54_reset_reason = 0
+
+// The load capacitance, in femtofarads, the DK's crystals are
+// specified for: X1 (32 MHz) 15 pF, X2 (32.768 kHz) 17 pF.
+let HFXO_LOAD_FF = 15000
+let LFXO_LOAD_FF = 17000
+
+// A 9-bit two's-complement slope field as a signed number.
+@no_alloc
+fn slope_of(trim: Int) -> Int
+    let s = trim & 0x1FF
+    if s >= 256
+        return s - 512
+    s
+
+// The 32 MHz crystal's INTCAP code for a load capacitance in
+// femtofarads, from the Product Specification's equation
+// CAPVALUE = (((CAP - 5.5) x (SLOPE + 791)) + OFFSET << 2) >> 8, in
+// picofarad units, rounded.  The valid range of CAP is 4.0 to 17.0 pF.
+@wrapping
+@no_alloc
+fn hfxo_intcap(trim: Int, load_ff: Int) -> Int
+    let offset = int.shr_logical(trim, 16) & 0x3FF
+    let mid = (((load_ff - 5500) * (slope_of(trim) + 791)) + (offset << 2) * 1000) >> 8
+    let code = mid / 1000
+    if mid % 1000 >= 500
+        return code + 1
+    code
+
+// The 32.768 kHz crystal's INTCAP code, from the Product
+// Specification's equation CAPVALUE = round((2 CAP - 12) x (SLOPE +
+// 0.765625 x 2^9) / 2^9 + OFFSET / 2^6).  The valid range of CAP is
+// 4 to 18 pF in 0.5 pF steps.
+@wrapping
+@no_alloc
+fn lfxo_intcap(trim: Int, load_ff: Int) -> Int
+    let offset = int.shr_logical(trim, 16) & 0x3FF
+    let mid = (2 * load_ff - 12000) * (slope_of(trim) + 392) + (offset << 3) * 1000
+    let code = mid / 512000
+    if mid % 512000 >= 256000
+        return code + 1
+    code
+
+// Opens one debug-access signal of the TAMPC, the way Nordic's SystemInit
+// does for a build that leaves the debugger usable: the boot closes the
+// signal, and a debugger finds the part locked until the firmware writes
+// the signal open.  A pin reset or a power cycle closes it again, so the
+// write is made on every boot.  A signal the hardware has locked low (the
+// UICR asks for APPROTECT) stays as it is.  A signal locked open is a
+// state the part cannot be in on purpose: the watchdog is started with
+// the shortest period, which resets the chip.
+@no_alloc
+fn open_debug_signal(ctrl: Int) [hw]
+    let v = hw.mmio_read(ctrl, 32)
+    if (v & 2) != 0
+        if (v & 1) != 0
+            hw.mmio_write(WDT30_CONFIG, 32, 9)
+            hw.mmio_write(WDT30_CRV, 32, 0xF)
+            hw.mmio_write(WDT30_TASKS_START, 32, 1)
+            while true
+                pass
+        return
+    hw.mmio_write(ctrl, 32, TAMPC_CLEAR_WRITEPROTECTION)
+    hw.mmio_write(ctrl, 32, TAMPC_OPEN)
+
+// What Nordic's SystemInit adds for the nRF54L15 after the factory trim
+// (the packages whose `nrf54_chip` says `L15_SYSINIT`): the engineering-sample
+// configuration word, and the workarounds of errata 32, 40 and 31, which
+// apply to revision 1 of the part only.  The word at OSCILLATORS + 0x440
+// is written 0xC8 when it reads 0.  Erratum 32 writes 0x1EA9E040 to
+// OSCILLATORS + 0x640 when FICR 0x00FFC334 is at most 0x180A1D00; erratum 40
+// writes 0x040A0078 to the RADIO's word at 0x7AC; erratum 31 writes 0x34 to
+// OSCILLATORS + 0x624 and clears bit 19 of the word at OSCILLATORS + 0x63C.
+@no_alloc
+fn nrf54l15_sysinit() [hw]
+    if hw.mmio_read(OSC_ES_CONFIG, 32) == 0
+        hw.mmio_write(OSC_ES_CONFIG, 32, 0xC8)
+    if hw.mmio_read(FICR_PART_CODE, 32) == PART_CODE_L15 and hw.mmio_read(FICR_PART_REVISION, 32) == 1
+        if hw.mmio_read(FICR_ERRATUM_32_KEY, 32) <= 0x180A1D00
+            hw.mmio_write(OSC_ERRATUM_32, 32, 0x1EA9E040)
+        hw.mmio_write(RADIO_ERRATUM_40, 32, 0x040A0078)
+        hw.mmio_write(OSC_ERRATUM_31_A, 32, 0x34)
+        hw.mmio_write(OSC_ERRATUM_31_B, 32, hw.mmio_read(OSC_ERRATUM_31_B, 32) & 0xFFF7FFFF)
+
+// The copies compute addresses from constants and from the counter of a
+// loop over a constant range, so the compiler knows each address's
+// bounds and emits no overflow check (which would call the runtime's
+// panic before the runtime exists), and no `@wrapping` is needed.
+@system_init
+fn system_init() [hw, mutate]
+    // The CPU runs at 128 MHz; the part starts at 64 MHz.  The register
+    // is retained across a reset that leaves the clocks running, so it is
+    // written only when it does not already say 128 MHz.
+    if hw.mmio_read(OSC_PLL_CURRENTFREQ, 32) != PLL_FREQ_128M
+        hw.mmio_write(OSC_PLL_FREQ, 32, PLL_FREQ_128M)
+    if nrf54_chip.kmu_wait()
+        hw.mmio_read(nrf54_chip.kmu_status(), 32)
+
+    // Erratum 37.
+    hw.mmio_write(TAD_ERRATUM_37, 32, 1)
+
+    // The regulator the manifest's `[power] dcdc` picks, or the board's
+    // default when the manifest has no key, whatever the boot before this
+    // one left.
+    hw.mmio_write(VREGMAIN_DCDCEN, 32, if core.power.DCDC then 1 else 0)
+
+    open_debug_signal(nrf54_chip.tampc_domain_dbgen())
+    open_debug_signal(nrf54_chip.tampc_domain_niden())
+    open_debug_signal(nrf54_chip.tampc_domain_spiden())
+    open_debug_signal(nrf54_chip.tampc_domain_spniden())
+    open_debug_signal(nrf54_chip.tampc_ap_dbgen())
+
+    // The factory trim.
+    for n in 0..FICR_TRIMCNF_COUNT
+        let addr = hw.mmio_read(FICR_TRIMCNF_ADDR + 8 * n, 32)
+        if addr == 0xFFFFFFFF or addr == 0
+            break
+        hw.mmio_write(addr, 32, hw.mmio_read(FICR_TRIMCNF_ADDR + 8 * n + 4, 32))
+
+    if nrf54_chip.l15_sysinit()
+        nrf54l15_sysinit()
+
+    let reas = hw.mmio_read(RESET_RESETREAS, 32)
+    hw.mmio_write(RESET_RESETREAS, 32, reas)
+    nrf54_reset_reason = if (reas & RESETREAS_RESETPIN) != 0 then 2 else if (reas & RESETREAS_WATCHDOGS) != 0 then 3 else if (reas & RESETREAS_SOFT) != 0 then 4 else if reas == 0 then 1 else 0
+
+    // Off, then on: the cache invalidates itself on the transition to
+    // enabled, which a write of 1 to a cache already enabled is not.
+    hw.mmio_write(ICACHE_ENABLE, 32, 0)
+    hw.mmio_write(ICACHE_ENABLE, 32, 1)
+
+    hw.mmio_write(OSC_XOSC32M_INTCAP, 32, hfxo_intcap(hw.mmio_read(FICR_XOSC32MTRIM, 32), HFXO_LOAD_FF))
+    hw.mmio_write(OSC_XOSC32KI_INTCAP, 32, lfxo_intcap(hw.mmio_read(FICR_XOSC32KTRIM, 32), LFXO_LOAD_FF))
+
+    hw.mmio_write(nrf54_chip.glitchdet_config(), 32, 0)
+
+    // CPACR: CP10 and CP11 (the FPU) full access.  The compiler builds
+    // the Cortex-M33 for its FPU (the hard-float ABI, FPv5 with single
+    // precision), so the program's first fp32 operation faults without
+    // this write.
+    hw.mmio_write(0xE000ED88, 32, hw.mmio_read(0xE000ED88, 32) | (3 << 20) | (3 << 22))
+    hw.dsb()
+    hw.isb()
+
+    // The KMU runs its boot preparation to completion before the
+    // program starts.
+    if nrf54_chip.kmu_wait()
+        while (hw.mmio_read(nrf54_chip.kmu_status(), 32) & 1) != 0
+            pass
+
+// ── The runtime ──────────────────────────────────────────────────────
+
+// What the board gives the runtime: the UARTE `--hci-uart=physical`
+// drives.
+pub @value
+struct Nrf54Runtime
+    serial: Nrf54Serial
+
+// CLOCK's registers the hooks use.
+let CLOCK_TASKS_XOSTART = 0x5010E000
+let CLOCK_TASKS_XOSTOP = 0x5010E004
+let CLOCK_TASKS_PLLSTART = 0x5010E008
+let CLOCK_TASKS_PLLSTOP = 0x5010E00C
+let CLOCK_TASKS_LFCLKSTART = 0x5010E010
+let CLOCK_EVENTS_XOSTARTED = 0x5010E100
+let CLOCK_EVENTS_LFCLKSTARTED = 0x5010E108
+let CLOCK_EVENTS_XOTUNED = 0x5010E110
+let CLOCK_LFCLK_SRC = 0x5010E440
+let CLOCK_LFCLK_STAT = 0x5010E44C
+
+// LFCLK.SRC: the 32.768 kHz crystal oscillator, and the two others the
+// field names: the RC oscillator (0) and the synthesised clock (2).
+let LFCLK_SRC_LFXO = 1
+let LFCLK_SRC_SYNT = 2
+
+// LFCLK.STAT.STATE, bit 16: the low-frequency clock runs, and its source
+// can no longer change.
+let LFCLK_STAT_RUNNING = 0x10000
+
+// The source `clock_lf_start` selects: the crystal until `clock_lf_select`
+// names another.
+var nrf54_lf_src = 1
+
+// Reads of XOSTARTED before `serial_init` gives up on the crystal.  The
+// 32 MHz crystal settles in under a millisecond; the bound is several
+// seconds at 128 MHz, so a board without the crystal fails to start
+// the link rather than hanging.
+let XO_SPINS = 8000000
+
+// ── The idle task's timer: a compare channel of the GRTC ───────────────
+//
+// The scheduler's tick is SysTick, whose clock the application core gates
+// while it sleeps in `wfi`, so the deadline of a park or a `sleep_ms` that
+// the idle task waits for is kept by the GRTC: the arch port calls these
+// two functions when this runtime's runtime.toml says `idle_timer =
+// "chip"` (docs/embedded/runtime-contract.md, "The idle task's timer"),
+// and the interrupt of the GRTC's group 2, which the third function
+// serves, runs the scheduler.  The GRTC is the Secure instance at
+// 0x500E2000 and the core reads SYSCOUNTER index 2, as the board's clock
+// does (bsp.nv); the window is compare channel 11, which nothing else
+// uses, on line 228.  The driver and the reasons are nrf54_grtc_sleep.nv's.
+@no_alloc
+fn idle_grtc() -> Nrf54GrtcSleep
+    Nrf54GrtcSleep { clock: Nrf54GrtcClock { grtc: Nrf54Grtc { base: 0x500E2000 }, index: 2 }, chan: 11, irq: 228 }
+
+@export("novo_chip_idle_start")
+@no_alloc
+fn nrf54_idle_start(us: u32) -> u32 [hw, mutate]
+    idle_grtc().start(us as Int) as u32
+
+@export("novo_chip_idle_stop")
+@no_alloc
+fn nrf54_idle_stop() -> u32 [hw, mutate]
+    idle_grtc().stop() as u32
+
+@isr(GRTC_2)
+fn nrf54_idle_interrupt() [hw, mutate]
+    idle_grtc().on_interrupt()
+
+// ── The high-frequency clocks at idle: the `[power]` table ───────────────
+//
+// With `release_hfxo_at_idle = true` in the manifest's `[power]` table the
+// build passes -DNOVO_POWER_IDLE, and the arch port calls the two
+// functions below around each window the GRTC holds
+// (docs/embedded/runtime-contract.md, item 6; docs/stdlib/power.md).  A
+// build without the table never calls them and the linker drops them.
+//
+// The stop withdraws the software's requests, the PLL's and the
+// crystal's, that `clock_hf_start` made.  The hardware requests what an
+// enabled peripheral or the core needs by itself, so a peripheral in use
+// keeps its clock; what the counts of `core.power` say is what software
+// holds on top of that, and a driver that takes a hold keeps the requests
+// where they are.  Not verified on the chip: that the core clock follows
+// the PLL's request (a window on the kit with the stop in place decides),
+// which is why the stop runs with interrupts masked just before
+// `wfi` and the start waits for the crystal before a task runs again.
+//
+// The break-even is the window below which stopping the crystal costs
+// more charge than it saves: the charge of one start (the crystal's start
+// time times its start current) over the current the stopped crystal
+// saves.  The nRF52840 data sheet's figures stand in for the nRF54L's and
+// are marked so: a running TIMER draws 418 uA on the internal oscillator
+// and 646 uA on the crystal (nRF52840 Product Specification, current
+// consumption, TIMER rows), 228 uA saved; the crystal starts in 200 to
+// 700 us with its calibration (Nordic Academy, "Understanding clocks on
+// the nRF52 Series"); the start current is an assumption of 1 mA, not in
+// any source read, so a start costs 0.2 to 0.7 uC.  The break-even is
+// 0.9 to 3.1 ms and the constant is the upper end.  Class: sibling
+// figures and an assumption, not verified for the nRF54LM20A; windows
+// measured on the kit replace them.
+let HFXO_BREAKEVEN_US = 3100
+
+// Reads of XOSTARTED a wake waits for the crystal; a few milliseconds at
+// 128 MHz.  The crystal settles in under a millisecond, so reaching the
+// bound means the crystal is not there, and the wake goes on without it.
+let XO_WAKE_SPINS = 400000
+
+// Withdraws the software's requests of the PLL and the crystal.
+@no_alloc
+fn nrf54_hf_stop() [hw]
+    hw.mmio_write(CLOCK_TASKS_PLLSTOP, 32, 1)
+    hw.mmio_write(CLOCK_TASKS_XOSTOP, 32, 1)
+
+// Requests the PLL and then the crystal (erratum 39), and waits for
+// XOSTARTED, at most XO_WAKE_SPINS reads.
+@no_alloc
+fn nrf54_hf_start_wait() [hw]
+    hw.mmio_write(CLOCK_EVENTS_XOSTARTED, 32, 0)
+    hw.mmio_write(CLOCK_EVENTS_XOTUNED, 32, 0)
+    hw.mmio_write(CLOCK_TASKS_PLLSTART, 32, 1)
+    hw.mmio_write(CLOCK_TASKS_XOSTART, 32, 1)
+    var spins = 0
+    while hw.mmio_read(CLOCK_EVENTS_XOSTARTED, 32) == 0 and spins < XO_WAKE_SPINS
+        spins = spins + 1
+
+// A window of `us` microseconds is held by the GRTC: stop the clocks when
+// nothing holds them and the window is longer than the break-even.  Answers
+// 1 for a stop, which `novo_chip_idle_leave` undoes, and 0 for none.
+@export("novo_chip_idle_enter")
+@no_alloc
+fn nrf54_idle_enter(us: u32) -> u32 [hw]
+    if core.power.depth_for(us as Int, HFXO_BREAKEVEN_US) == core.power.L2
+        nrf54_hf_stop()
+        return 1
+    0
+
+// The window ended: start what the enter stopped.
+@export("novo_chip_idle_leave")
+@no_alloc
+fn nrf54_idle_leave(level: u32) [hw]
+    if level != 0
+        nrf54_hf_start_wait()
+
+// Selects the source `clock_lf_start` starts: 0 the RC oscillator, 1 the
+// crystal, 2 the synthesised clock.  Answers 1, or 0 for a number the
+// field does not have and for a clock already running, whose source
+// cannot change.
+@no_alloc
+fn nrf54_lf_select(src: Int) -> Int [hw, mutate]
+    if src < 0 or src > LFCLK_SRC_SYNT
+        return 0
+    if (hw.mmio_read(CLOCK_LFCLK_STAT, 32) & LFCLK_STAT_RUNNING) != 0
+        return 0
+    nrf54_lf_src = src
+    1
+
+impl ChipRuntime for Nrf54Runtime
+    // ── The physical serial port: the board's console UARTE ──────────
+    //
+    // `--hci-uart=physical` passes the UART hooks the console that
+    // drives these; the log stays on its transport.  The UARTE needs
+    // the 32 MHz crystal for a stable link, so the init starts it
+    // (erratum 39: the PLL first) and waits, then runs the UARTE
+    // driver's own init.
+    fn serial_init(self, baud: Int) [hw, mutate]
+        self.clock_hf_start()
+        var spins = 0
+        while hw.mmio_read(CLOCK_EVENTS_XOSTARTED, 32) == 0 and spins < XO_SPINS
+            spins = spins + 1
+        self.serial.init(baud)
+
+    fn serial_write_byte(self, b: Int) [hw, mutate]
+        self.serial.write_byte(b)
+
+    fn serial_try_write_byte(self, b: Int) -> Int [hw, mutate]
+        self.serial.try_write_byte(b)
+
+    fn serial_try_write_buf(self, at: Int, n: Int) -> Int [hw, mutate]
+        self.serial.try_write_buf(at, n)
+
+    fn serial_read_byte(self) -> Int [hw, mutate]
+        self.serial.read_byte()
+
+    fn serial_try_read_byte(self) -> Int [hw, mutate]
+        match self.serial.try_read_byte()
+            Some(b) => b
+            None => -1
+
+    fn serial_rx_arm(self, f: Future) -> Int [hw, mutate]
+        self.serial.read_arm(f)
+
+    fn serial_rx_disarm(self) -> Bool [hw, mutate]
+        self.serial.read_disarm()
+
+    fn serial_rx_irq_count(self) -> Int [hw, mutate]
+        self.serial.read_irqs()
+
+    fn serial_write_dma(self, data: Bytes, f: Future) -> Int [hw, mutate]
+        self.serial.write_arm(data, f)
+
+    // The console UARTE's interrupt completes a receive `serial_rx_arm`
+    // armed and a transmit `serial_write_dma` started.  Its line is the one
+    // it shares with the other serial blocks of its instance number
+    // (SERIAL30 on the nRF54LM20 DK, SERIAL20 on the nRF54L15 DK), which the
+    // board aliases `CONSOLE_UARTE`.  The build emits this handler only
+    // when it drives the UARTE.
+    @isr(CONSOLE_UARTE)
+    fn serial_interrupt(self) [hw, mutate]
+        self.serial.on_interrupt()
+
+    // ── The clock sources ────────────────────────────────────────────
+    //
+    // Each start is the start task and returns at once; `*_started`
+    // reports whether the clock has settled.  The high-frequency start
+    // is the 32 MHz crystal (HFXO), the PLL first (erratum 39); it
+    // reports started at XOSTARTED, which is enough for every
+    // peripheral but the RADIO, which also waits for XOTUNED.  The
+    // low-frequency start selects the 32.768 kHz crystal, which the
+    // clock control starts from the RC oscillator and switches to the
+    // crystal once it is available, so LFCLKSTARTED is the crystal's.
+    fn clock_hf_start(self) [hw, mutate]
+        hw.mmio_write(CLOCK_EVENTS_XOSTARTED, 32, 0)
+        hw.mmio_write(CLOCK_EVENTS_XOTUNED, 32, 0)
+        hw.mmio_write(CLOCK_TASKS_PLLSTART, 32, 1)
+        hw.mmio_write(CLOCK_TASKS_XOSTART, 32, 1)
+
+    // The stop withdraws the software's requests of the PLL and the
+    // crystal (see nrf54_hf_stop); the hardware keeps what a running
+    // peripheral asks for.  Answers 1.
+    fn clock_hf_stop(self) -> Int [hw, mutate]
+        nrf54_hf_stop()
+        1
+
+    fn clock_hf_started(self) -> Int [hw, mutate]
+        if hw.mmio_read(CLOCK_EVENTS_XOSTARTED, 32) != 0 then 1 else 0
+
+    fn clock_lf_start(self) [hw, mutate]
+        hw.mmio_write(CLOCK_EVENTS_LFCLKSTARTED, 32, 0)
+        hw.mmio_write(CLOCK_LFCLK_SRC, 32, nrf54_lf_src)
+        hw.mmio_write(CLOCK_TASKS_LFCLKSTART, 32, 1)
+
+    fn clock_lf_select(self, src: Int) -> Int [hw, mutate]
+        nrf54_lf_select(src)
+
+    fn clock_lf_started(self) -> Int [hw, mutate]
+        if hw.mmio_read(CLOCK_EVENTS_LFCLKSTARTED, 32) != 0 then 1 else 0
+
+    // ── Why the chip reset ───────────────────────────────────────────
+    fn reset_reason(self) -> Int [hw, mutate]
+        nrf54_reset_reason

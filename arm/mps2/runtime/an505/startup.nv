@@ -1,0 +1,108 @@
+// an505/startup.nv — the runtime of the Arm MPS2 AN505 machine QEMU
+// emulates, a Cortex-M33 in an SSE-200 subsystem with the CMSDK
+// peripherals, in Novo: the boot, SystemInit and the hooks.
+//
+// `@reset` marks the Reset_Handler.  The compiler emits the Cortex-M boot
+// sequence from it: copy .data from flash to RAM, zero .bss, call
+// SystemInit (the `@system_init` function below), then main.  The
+// compiler also emits Default_Handler, which waits with `wfe`, and a weak
+// alias of it for every handler the table below names; a strong handler
+// (an `@isr`, the arch port's SVC, PendSV and SysTick) takes its slot.
+//
+// The core leaves reset in the Secure state and reads its initial stack
+// pointer and reset address from 0x10000000, the secure alias of its
+// code memory, so the vector table sits there.  Its interrupt slots are
+// the `irq` lines of orbit/bsp/arm/mps2/mps2-an505/src/bsp.nv, which
+// names only the lines measured on the machine: a line the board does
+// not declare is a reserved slot, and an `@isr` name it does not
+// declare is refused.
+//
+// The program runs in the Secure state, so each device is addressed
+// through its secure alias, 0x5xxx_xxxx: the machine's peripheral
+// protection controllers refuse the non-secure aliases at 0x4xxx_xxxx
+// to secure code.  SecureFault stays disabled (SHCSR.SECUREFAULTENA is
+// never set), so a security violation escalates to HardFault, and the
+// table leaves its slot reserved.
+//
+// The hooks are one impl of ChipRuntime.  The log and the console's
+// writes are the build's log transport, semihosting, which QEMU serves
+// under `-semihosting`, and so is a console read that waits.  The
+// console's other reads are the machine's CMSDK UART0, which
+// `-nographic` connects to the terminal QEMU runs in, through the driver
+// cmsdk_uart in orbit/bsp/arm/blocks/, which the board reaches through
+// its manifest's `[bsp] blocks`.  The board gives the runtime its UART
+// as the field of `Mps2Runtime`, which its src/bsp.nv builds in a
+// `@chip_runtime` function.  The machine's GPIO, clock and storage are
+// not the runtime's: the board names them for `hal.gpio`, `hal.timer`
+// and `hal.block` with `@hal` functions.  The machine has no clock to
+// start, so the clock sources keep the trait's answer, running.  The
+// family has no C.
+
+use cmsdk_uart
+
+@reset
+fn reset_handler()
+    pass
+
+vector_table cortex_m at 0x10000000
+    initial_stack_pointer _estack
+    reset                 Reset_Handler
+    nmi                   NMI_Handler
+    hard_fault            HardFault_Handler
+    mem_manage            MemManage_Handler
+    bus_fault             BusFault_Handler
+    usage_fault           UsageFault_Handler
+    svc                   SVC_Handler
+    debug_monitor         DebugMon_Handler
+    pendsv                PendSV_Handler
+    systick               SysTick_Handler
+    irqs from bsp.mps2_an505
+
+// ── SystemInit ───────────────────────────────────────────────────────
+//
+// The machine has no clock tree to start and no trim to load: QEMU runs
+// it at its board clock from reset.  SystemInit gives the core full
+// access to the floating-point unit.  The compiler builds the
+// Cortex-M33 for its FPU (the hard-float ABI, FPv5 with single
+// precision), so the program's first fp32 operation faults without this
+// write.  The core stays in the Secure state it leaves
+// reset in; nothing here configures a non-secure image.
+@system_init
+fn system_init() [hw]
+    // CPACR: CP10 and CP11 (the FPU) full access, then the barriers that
+    // put the change in force before the next instruction.
+    hw.mmio_write(0xE000ED88, 32, hw.mmio_read(0xE000ED88, 32) | (3 << 20) | (3 << 22))
+    hw.dsb()
+    hw.isb()
+
+// ── The runtime ──────────────────────────────────────────────────────
+
+// What the board gives the runtime: the console's UART.
+pub @value
+struct Mps2Runtime
+    uart: Mps2Uart
+
+impl ChipRuntime for Mps2Runtime
+    // ── The console's input: UART0 ───────────────────────────────────
+    //
+    // Whatever the log transport, a read that does not wait and a read
+    // armed on a Future are UART0's, since semihosting's read cannot
+    // answer without waiting and raises no interrupt.
+    fn uart_try_read_byte<C: Console>(self, console: C) -> Int [hw, mutate]
+        self.uart.try_read_byte()
+
+    fn uart_rx_arm<C: Console>(self, console: C, f: Future) -> Int [hw, mutate]
+        self.uart.read_arm(f)
+
+    fn uart_rx_disarm<C: Console>(self, console: C) -> Bool [hw, mutate]
+        self.uart.read_disarm()
+
+    fn uart_rx_irq_count<C: Console>(self, console: C) -> Int [hw, mutate]
+        self.uart.read_irqs()
+
+    // UART0's receive interrupt completes a read `uart_rx_arm` armed.
+    // The build emits this handler in every build, since the impl takes
+    // the console's armed read onto the UART.
+    @isr(UART0RX)
+    fn serial_interrupt(self) [hw, mutate]
+        self.uart.on_interrupt()

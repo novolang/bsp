@@ -1,0 +1,295 @@
+// bus_probe — runs the nRF54L family's TWIM and SPIM drivers on this
+// board, through the embedded-hal-nv handles `BoardI2c` and `BoardSpi`,
+// the `hal.i2c` and `hal.spi` hooks and the drivers' own types, and
+// prints one line per result for tests/bus.sh to check.
+//
+// Nothing is wired to the board's I2C pins (P1.03 SDA and P1.04 SCL)
+// or SPI pins (P1.07 SCK, P1.06 MOSI, P1.05 MISO), so the program
+// checks what an unattached bus shows: every address answers a NACK, the
+// lines idle high through the chip's pull-ups, a read of the SPI bus
+// returns the level of MISO's pull, the pins idle at the mode's levels,
+// the byte counts EasyDMA reports, the times a transfer takes at each
+// rate, and the SPIM and the TWIM of one instance switching the shared
+// ENABLE register.  A loopback, MOSI wired to MISO, is NOT in this
+// program: the bytes of a write read back are NOT VERIFIED on the board.
+
+use core.rt
+use embedded_hal
+use nrf54_gpio
+use nrf54_twim
+use nrf54_spim
+
+// Port 1's IN, and MISO's PIN_CNF (P1.05).  The addresses are the secure
+// aliases', as the board names its instances.
+const P1_IN = 0x500D820C
+const P1_PIN_CNF5 = 0x500D8294
+
+// TWIM22's and SPIM22's registers, at the address they share, and
+// SPIM21's.
+const TWIM22_ENABLE = 0x500C8500
+const TWIM22_FREQUENCY = 0x500C8524
+const SPIM21_ENABLE = 0x500C7500
+const SPIM21_PRESCALER = 0x500C752C
+const SPIM21_TXD_AMOUNT = 0x500C7744
+const SPIM21_RXD_AMOUNT = 0x500C770C
+
+// A short wait after each line keeps the RTT buffer, which the host
+// empties every 100 ms or so, from filling and dropping text.
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+    hal.timer.delay_ms(8)
+
+fn flag(b: Bool) -> Int
+    if b
+        return 1
+    return 0
+
+fn or_none(o: ?[u8]) -> Int
+    match o
+        Some(buf) => list.len(buf)
+        None => -1
+
+fn or_none_int(o: ?Int) -> Int
+    match o
+        Some(v) => v
+        None => -1
+
+fn sum(buf: [u8]) -> Int
+    var s = 0
+    for b in buf
+        s = s + (b as Int)
+    s
+
+// A port 1 pin, as the input buffer reads it.
+fn p1(pin: Int) -> Int [hw]
+    int.shr_logical(hw.mem_read32(P1_IN), pin - 32) & 1
+
+// The list of `n` bytes of 0xA5.
+fn bytes_of(n: Int) -> [u8]
+    var out: [u8] = list.with_capacity(n)
+    for _i in 0..n
+        let _ = list.try_push(out, 0xA5 as u8)
+    out
+
+// The microseconds a scan of every address from 8 to 119 takes, the least
+// of three scans: the debugger halts the core now and then while it
+// attaches, and the timer keeps counting, so a scan can only come out
+// too long.
+fn scan_once(i2c: BoardI2c) -> Int [hw]
+    var empty: [u8] = list.with_capacity(0)
+    let t0 = hal.timer.ticks_us()
+    for a in 8..120
+        let _ = i2c.write(a, empty)
+    hal.timer.ticks_us() - t0
+
+fn scan(i2c: BoardI2c) -> Int [hw]
+    var least = scan_once(i2c)
+    for _i in 0..2
+        let t = scan_once(i2c)
+        if t < least
+            least = t
+    least
+
+// How many of the addresses from 8 to 119 acknowledged.
+fn scan_acks(i2c: BoardI2c) -> Int [hw]
+    var empty: [u8] = list.with_capacity(0)
+    var acks = 0
+    for a in 8..120
+        if i2c.write(a, empty)
+            acks = acks + 1
+    acks
+
+@tier(rt)
+fn i2c_part() [hw]
+    let i2c = BoardI2c { id: 0 }
+    let one = [0 as u8]
+    // Before init the first transfer starts the bus at 100 kHz.
+    line("enable before init=", hw.mem_read32(TWIM22_ENABLE))
+    line("nobody before init=", flag(i2c.write(0x50, one)))
+    line("enable after the first write=", hw.mem_read32(TWIM22_ENABLE))
+    i2c.init(100000)
+    line("frequency at 100k=", hw.mem_read32(TWIM22_FREQUENCY))
+    line("scl idle=", p1(36))
+    line("sda idle=", p1(35))
+    let t100 = scan(i2c)
+    line("scan acks=", scan_acks(i2c))
+    line("scan us at 100k=", t100)
+    i2c.init(250000)
+    line("frequency at 250k=", hw.mem_read32(TWIM22_FREQUENCY))
+    line("scan us at 250k=", scan(i2c))
+    i2c.init(400000)
+    line("frequency at 400k=", hw.mem_read32(TWIM22_FREQUENCY))
+    line("scan us at 400k=", scan(i2c))
+    line("scan acks at 400k=", scan_acks(i2c))
+    i2c.init(1000000)
+    line("frequency at 1M=", hw.mem_read32(TWIM22_FREQUENCY))
+    line("scan us at 1M=", scan(i2c))
+    i2c.init(0)
+    line("frequency at 0=", hw.mem_read32(TWIM22_FREQUENCY))
+    // Each shape of transfer to an address nobody answers.
+    line("nobody write=", flag(i2c.write(0x48, [1 as u8, 2 as u8, 3 as u8])))
+    line("nobody read=", or_none(i2c.read(0x48, 2)))
+    line("nobody write_read=", or_none(i2c.write_read(0x48, [0 as u8], 2)))
+    line("nobody write_read empty=", or_none(i2c.write_read(0x48, [], 2)))
+    line("nobody read_reg=", or_none_int(i2c.read_reg(0x48, 0)))
+    line("nobody write_reg=", flag(i2c.write_reg(0x48, 1, 0x28)))
+    line("nobody read 0 bytes=", or_none(i2c.read(0x48, 0)))
+    line("nobody read 300 bytes=", or_none(i2c.read(0x48, 300)))
+    line("write of 256 bytes=", flag(i2c.write(0x48, bytes_of(256))))
+    line("write of 255 bytes=", flag(i2c.write(0x48, bytes_of(255))))
+    line("write_read of 256 bytes=", or_none(i2c.write_read(0x48, bytes_of(256), 1)))
+    line("write_read of 255 bytes=", or_none(i2c.write_read(0x48, bytes_of(255), 1)))
+    // The hooks, the way a driver reaches them.
+    line("hal read_reg=", hal.i2c.read_reg(0x48, 1))
+    line("hal write_reg=", flag(hal.i2c.write_reg(0x48, 1, 0x28)))
+    // The bus works after all those NACKs.
+    line("scan acks after the nacks=", scan_acks(i2c))
+    line("scl idle after=", p1(36))
+    line("sda idle after=", p1(35))
+    line("twim pure 100k=", nrf54_twim.twim54_frequency(100000))
+    line("twim pure below 100k=", nrf54_twim.twim54_frequency(50000))
+    line("twim pure 300k=", nrf54_twim.twim54_frequency(300000))
+    line("twim pure 500k=", nrf54_twim.twim54_frequency(500000))
+    line("twim pure 2M=", nrf54_twim.twim54_frequency(2000000))
+
+// SPIM time of a write of `n` bytes at the rate `freq`, in microseconds,
+// the least of three writes.
+fn write_time(spi: BoardSpi, freq: Int, n: Int) -> Int [hw]
+    spi.init(freq, 0)
+    let data = bytes_of(n)
+    var least = 1000000000
+    for _i in 0..3
+        let t0 = hal.timer.ticks_us()
+        spi.write(data)
+        let t = hal.timer.ticks_us() - t0
+        if t < least
+            least = t
+    least
+
+@tier(rt)
+fn spi_part() [hw]
+    let spi = BoardSpi { id: 0 }
+    line("spim21 enable before init=", hw.mem_read32(SPIM21_ENABLE))
+    // Before init the first transfer starts the bus at 1 MHz, mode 0.
+    line("transfer before init=", spi.transfer(0xA5))
+    line("spim21 enable after the first transfer=", hw.mem_read32(SPIM21_ENABLE))
+    line("spim21 divisor at start=", hw.mem_read32(SPIM21_PRESCALER))
+    spi.init(1000000, 0)
+    line("sck idle in mode 0=", p1(39))
+    line("miso with pull-up=", p1(37))
+    line("transfer 0xA5 on an idle bus=", spi.transfer(0xA5))
+    line("transfer 0 on an idle bus=", spi.transfer(0))
+    line("transfer amounts=", hw.mem_read32(SPIM21_TXD_AMOUNT) * 100 + hw.mem_read32(SPIM21_RXD_AMOUNT))
+    line("read 4 sum=", sum(spi.read(4)))
+    line("read 0 length=", list.len(spi.read(0)))
+    line("read negative length=", list.len(spi.read(-3)))
+    line("read 300 length=", list.len(spi.read(300)))
+    line("read 300 sum=", sum(spi.read(300)))
+    line("read 600 length=", list.len(spi.read(600)))
+    // MISO pulled down: the bus reads 0.  The pull is the pad's, set in
+    // PIN_CNF; the SPIM leaves it alone.
+    hw.mem_write32(P1_PIN_CNF5, 4)
+    line("miso with pull-down=", p1(37))
+    line("read 4 sum with pull-down=", sum(spi.read(4)))
+    line("transfer 0xFF with pull-down=", spi.transfer(0xFF))
+    hw.mem_write32(P1_PIN_CNF5, 12)
+    line("transfer 0x00 with pull-up again=", spi.transfer(0))
+    // Writes of every size.
+    spi.write(bytes_of(10))
+    line("write 10 amounts=", hw.mem_read32(SPIM21_TXD_AMOUNT) * 1000 + hw.mem_read32(SPIM21_RXD_AMOUNT))
+    spi.write(bytes_of(255))
+    line("write 255 txd=", hw.mem_read32(SPIM21_TXD_AMOUNT))
+    spi.write(bytes_of(600))
+    line("write 600 last txd=", hw.mem_read32(SPIM21_TXD_AMOUNT))
+    spi.write(bytes_of(0))
+    line("write 0 amounts kept=", hw.mem_read32(SPIM21_TXD_AMOUNT))
+    // The idle level of SCK in each mode, left by the last transfer.
+    spi.init(1000000, 1)
+    let _ = spi.transfer(1)
+    line("sck idle in mode 1=", p1(39))
+    spi.init(1000000, 2)
+    let _ = spi.transfer(1)
+    line("sck idle in mode 2=", p1(39))
+    spi.init(1000000, 3)
+    let _ = spi.transfer(1)
+    line("sck idle in mode 3=", p1(39))
+    // Mode 0 above a divisor of 2 takes anomaly 8's workaround; mode 1
+    // does not; the divisor 2 does not either.
+    spi.init(1000000, 0)
+    line("anomaly 8 transfer=", spi.transfer(0xA5))
+    spi.init(8000000, 0)
+    line("divisor 2 transfer=", spi.transfer(0xA5))
+    // The rates: a write of 100 bytes at each, whose time is eight bits
+    // a byte at the clock plus the driver's few microseconds.
+    line("write 100 us at 125k=", write_time(spi, 125000, 100))
+    line("divisor at 125k=", hw.mem_read32(SPIM21_PRESCALER))
+    line("write 100 us at 1M=", write_time(spi, 1000000, 100))
+    line("divisor at 1M=", hw.mem_read32(SPIM21_PRESCALER))
+    line("write 100 us at 8M=", write_time(spi, 8000000, 100))
+    line("divisor at 8M=", hw.mem_read32(SPIM21_PRESCALER))
+    line("write 100 us above 8M=", write_time(spi, 32000000, 100))
+    line("divisor above 8M=", hw.mem_read32(SPIM21_PRESCALER))
+    let _ = write_time(spi, 0, 1)
+    line("divisor at 0=", hw.mem_read32(SPIM21_PRESCALER))
+    line("pure 16M/1M=", nrf54_spim.spim54_divisor(16000000, 1000000))
+    line("pure 16M/3M=", nrf54_spim.spim54_divisor(16000000, 3000000))
+    line("pure 16M/9M=", nrf54_spim.spim54_divisor(16000000, 9000000))
+    line("pure 16M/1k=", nrf54_spim.spim54_divisor(16000000, 1000))
+    line("pure 128M/64M=", nrf54_spim.spim54_divisor(128000000, 64000000))
+    line("pure 128M/16M=", nrf54_spim.spim54_divisor(128000000, 16000000))
+
+// The identity part: TWIM22 and SPIM22 are one instance, so starting the
+// one stops the other.  The SPIM22 here borrows the board's SPI pins.
+fn spim22() -> Nrf54Spi
+    Nrf54Spi { spim: Nrf54Spim { base: 0x500C8000 }, gpio: bsp_gpio(),
+               sck: 39, mosi: 38, miso: 37, miso_pull: 3, core_hz: 16000000 }
+
+// The same SPIM21 as the board's, told it runs from a 128 MHz core
+// clock, which only makes the driver choose the divisor and the drive of
+// instance 00: NOT a measurement of SPIM00.
+fn spim21_fast() -> Nrf54Spi
+    Nrf54Spi { spim: Nrf54Spim { base: 0x500C7000 }, gpio: bsp_gpio(),
+               sck: 39, mosi: 38, miso: 37, miso_pull: 3, core_hz: 128000000 }
+
+fn bsp_gpio() -> Nrf54Gpio
+    Nrf54Gpio { p0: Nrf54GpioPort { base: 0x5010A000 }, p1: Nrf54GpioPort { base: 0x500D8200 },
+                p2: Nrf54GpioPort { base: 0x50050400 },
+                pins0: 0x3FF, pins1: 0xFFFFFFFF, pins2: 0x7FF }
+
+@tier(rt)
+fn identity_part() [hw]
+    let i2c = BoardI2c { id: 0 }
+    let s22 = spim22()
+    s22.init(1000000, 0)
+    line("identity enable as spim=", hw.mem_read32(TWIM22_ENABLE))
+    line("identity spim22 transfer=", s22.transfer(0xA5))
+    line("identity i2c write=", flag(i2c.write(0x48, [0 as u8])))
+    line("identity enable as twim=", hw.mem_read32(TWIM22_ENABLE))
+    s22.init(1000000, 0)
+    line("identity enable as spim again=", hw.mem_read32(TWIM22_ENABLE))
+    line("identity i2c read=", or_none(i2c.read(0x48, 1)))
+    line("identity enable as twim again=", hw.mem_read32(TWIM22_ENABLE))
+    // The SPIM starts again by itself when the TWIM has the instance.
+    s22.write(bytes_of(2))
+    line("identity enable after a spi write=", hw.mem_read32(TWIM22_ENABLE))
+    hw.mem_write32(TWIM22_ENABLE, 0)
+    // The 128 MHz parameters, on SPIM21.
+    hw.mem_write32(SPIM21_ENABLE, 0)
+    let f = spim21_fast()
+    f.init(8000000, 0)
+    line("fast instance divisor=", hw.mem_read32(SPIM21_PRESCALER))
+    line("fast instance transfer=", f.transfer(0xA5))
+    hw.mem_write32(SPIM21_ENABLE, 0)
+
+@tier(rt)
+fn main() [hw, time]
+    bsp.board.init()
+    hal.uart.write("bus probe\n")
+    i2c_part()
+    spi_part()
+    identity_part()
+    hal.uart.write("probe done\n")
+    loop
+        core.rt.sleep_ms(1000)

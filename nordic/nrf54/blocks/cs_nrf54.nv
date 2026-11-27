@@ -1,0 +1,1346 @@
+// nrf54/cs_nrf54.nv — the Channel Sounding backend of the nRF54LM20: `CsRadio` for the `Nrf54Air` of `radio_nrf54.nv`, as the bring-up on
+// the DK pair measured it (planning/BLE-CS-NRF54-BRINGUP.md).  An image that does not `use cs_nrf54` links none of it.
+//
+// What runs, for a plan on LE 1M with access address only, no antenna switching and the mandatory timings:
+//   REFLECTOR   mode 0 (the reply to the first packet of the initiator), mode 1 (the reply, with the RTT block as the reflector, the words of
+//               its acquisition kept) and mode 2 (the tone, an unmodulated carrier).
+//   INITIATOR   mode 0 (the packet, the reflector's packet and its tone measured by CSTONES for the frequency offset), mode 1 (as the
+//               reflector's, with the RTT block as the initiator) and mode 2 (the carrier, then the reflector's tone measured by CSTONES).
+// `cs_run` of the reflector listens on the channel of the first step for the access address of the initiator, and every time after that is
+// taken from the ADDRESS event of that packet (the timer captures it through the DPPI), as the specification asks of a reflector.  The
+// initiator takes its times from the start `t0_us` of the run.  Transmissions are started by compare registers of TIMER10 over the DPPI, so
+// the instants are the timer's and the processor only has to program them in time.  TIMER10 is the clock of the Link Layer and is never
+// cleared; the compare registers hold the stamp plus the delay.
+//
+// How each part is made.
+//   CS_SYNC     a packet with the access address, an S1 field of 4 bits for the trailer and no payload, TIMING.RU fast (TXEN to READY 40.0 microseconds).
+//   mode 0 tone the reflector's packet is followed by the carrier in TXIDLE (no DISABLE shortcut, a timed DISABLE 140 microseconds after the
+//               start of the packet): the SoftDevice Controller measures a frequency offset of -1.4 ppm from it, where it measured +76.8
+//               ppm and rated every later tone low when there was none.
+//   tone        the unmodulated carrier the radio sends between READY and START: TXEN, no START, and a timed DISABLE.  The SoftDevice Controller
+//               rates both slots of the tone high in 62 of 62 steps for a carrier that begins 20 microseconds before the slot and lasts 95
+//               microseconds after its nominal start.
+//   CSTONES     the block takes a start only every second time: a start that follows a run (or a reset) is taken as the acknowledge and runs
+//               nothing.  `cstones_sync` brings the block to the state that takes a start, and every run is followed by an acknowledge.  76
+//               samples (NUMSAMPLES, the figure the SoftDevice Controller uses with NUMSAMPLESCOEFF 2**20/76) take about 20 microseconds.
+//
+// The round-trip time stamps (CS5c).  Both roles keep the record of the RTT block for each packet they receive and the instants of the ADDRESS events of the packets
+// they send and receive, on the timer: `cs_step_raw` gives the time of arrival as the instant of the ADDRESS event plus the sub-tick part of the record (`fine_ps`),
+// and the time of departure as the instant of the ADDRESS event of the packet sent, both in picoseconds from the origin of the role.  `cs_cal` gives the delays to
+// the centre of the CS_SYNC.  LE 2M runs as LE 1M does, with the preamble, the mode, the early frame sync delay and the timings of the reply and of the tone
+// after it (`tuned_phy`) for the PHY of the plan.  The antenna switch (`ant_slot`) sets one of four pins, named by the board, at the start of the T_SW window of each
+// slot of a tone block, from the antenna path permutation of the step.
+//
+// What does not run, and why (each is `ll_cs_radio.CS_UNSUPPORTED` or false at its site): the tone extension slot of the initiator's tone block as the reflector
+// (the slot reads at 0.69 of the amplitude of the first slot with a phase that turns from step to step; the initiator as measured, coherent with the first
+// slot), the delay of the tone window (`CsCal.tone_ps` stays zero), mode 3, LE 2M 2BT, the random and sounding sequences.  The antenna switching is checked at the
+// pins and on the timer only: the DK has one antenna, and the SoftDevice Controller on the other DK has one element, so no step with more than one path has met a peer.
+
+use ll_radio
+use ll_cs_radio
+use radio_nrf54
+
+const RADIO = 0x5008A000
+const TIMER10 = 0x50085000
+const DPPIC10 = 0x50082000
+
+// RADIO registers (nRF54LM20A Product Specification, RADIO).
+const R_TASKS_RXEN = 0x004
+const R_TASKS_DISABLE = 0x010
+const R_TASKS_AUXSTART = 0x038
+const R_TASKS_AUXSTOP = 0x03C
+const R_TASKS_CSTONESSTART = 0x0A0
+const R_SUB_TXEN = 0x100
+const R_SUB_RXEN = 0x104
+const R_SUB_START = 0x108
+const R_SUB_DISABLE = 0x110
+const R_PUB_ADDRESS = 0x30C
+const R_EVENTS_READY = 0x200
+const R_EVENTS_ADDRESS = 0x20C
+const R_EVENTS_DISABLED = 0x220
+const R_EVENTS_AUXEND = 0x2C0
+const R_EVENTS_CSTONESEND = 0x2C8
+const R_SHORTS = 0x400
+const R_MODE = 0x500
+const R_STATE = 0x520
+const R_AUXCNF = 0x548
+const R_AUXEN = 0x550
+const R_AUXPTR = 0x554
+const R_AUXMAX = 0x558
+const R_AUXAMOUNT = 0x55C
+const R_TIMING = 0x704
+const R_FREQUENCY = 0x708
+const R_TXPOWER = 0x710
+const R_RSSISAMPLE = 0x718
+const R_FREQFINETUNE = 0x804
+const R_PCNF0 = 0xE20
+const R_PCNF1 = 0xE28
+const R_BASE0 = 0xE2C
+const R_BASE1 = 0xE30
+const R_PREFIX0 = 0xE34
+const R_TXADDRESS = 0xE3C
+const R_RXADDRESSES = 0xE40
+const R_CRCCNF = 0xE44
+const R_PACKETPTR = 0xED0
+
+// RADIO.CSTONES and RADIO.RTT.
+const R_CS_MODE = 0x1000
+const R_CS_NUMSAMPLES = 0x1004
+const R_CS_FAEPEER = 0x1014
+const R_CS_PHASESHIFT = 0x1018
+const R_CS_COEFF = 0x101C
+const R_CS_PCT16 = 0x1020
+const R_CS_MAGPHASE = 0x1024
+const R_CS_FFOEST = 0x1034
+const R_CS_DOWNSAMPLE = 0x1038
+const R_CS_FREQOFFSET = 0x1044
+const R_RTTCONFIG = 0x1050
+
+// SHORTS: READY to START (bit 0), ADDRESS to RSSISTART (bit 4), PHYEND to DISABLE (bit 19).
+const SH_READY_START = 1
+const SH_ADDRESS_RSSISTART = 16
+const SH_PHYEND_DISABLE = 524288
+
+// TIMER10: the capture registers are the Link Layer's; the compare registers 0, 3 and 7 start the transmitter, the packet and the end of a
+// carrier, on the DPPI channels 8, 9 and 11 (the Link Layer uses 1 and 2); the capture register 4 takes the ADDRESS event on the channel 12.
+const T_CC = 0x540
+const T_PUBLISH_COMPARE = 0x1C0
+const T_SUB_CAPTURE = 0x0C0
+const T_ONESHOTEN = 0x580
+const T_TASKS_CAPTURE = 0x040
+const CC_SEEN = 6
+const CC_ADDR = 4
+const CC_TXEN = 0
+const CC_START = 3
+const CC_DISABLE = 7
+const CH_TXEN = 8
+const CH_START = 9
+const CH_DISABLE = 11
+const CH_ADDR = 12
+const CH_LL_ADDRESS = 2
+
+// Timings measured against the SoftDevice Controller (planning/BLE-CS-NRF54-BRINGUP.md).  `RAMP_US`: TXEN to READY.  `REPLY_TICKS`: the
+// START of a reply after the ADDRESS event of the packet it answers, in ticks of 31.25 ns (the SoftDevice Controller's time difference of a
+// mode 1 step was zero at 4580).  `TONE_US`: a reflector's tone is the carrier whose slot begins this long after the start the plan gives
+// the step, from the ADDRESS event of the first packet; the carrier begins `CARRIER_LEAD_US` before and lasts `carrier_hold_us` after.
+// `MODE0_TONE_US`: the carrier that follows the reflector's packet in mode 0 ends this long after the start of the packet (the packet lasts
+// 44, the guard time 10, the tone 80).
+const RAMP_US = 60
+const TONE_US = 38
+const MODE0_TONE_US = 140
+const CARRIER_LEAD_US = 20
+const REPLY_TICKS = 4580
+const REPLY_TICKS_2M = 4679
+const PHY_2M = 2
+
+// The switching time the backend reports and runs: the SoftDevice Controller's figure for GPIO switching (the pin is set in at most 4 microseconds, the switch settles in 6).
+const SWITCH_US = 10
+const MODE0_TONE_US_2M = 122
+const ORIGIN_US = 190
+const ORIGIN_US_2M = 168
+
+// The time stamps of a round-trip step.  `TICK_PS`: one tick of TIMER10 in picoseconds.  `FINE_PS`: the half width of the correlation of the RTT block, in
+// picoseconds per unit of (c - b) / a (see `fine_ps`); measured against the SoftDevice Controller as 559 ns (planning/BLE-CS-NRF54-BRINGUP.md, section 8).
+const TICK_PS = 31250
+const FINE_PS = 559000
+
+// The delays of `cs_cal` for LE 1M, in picoseconds: `CAL_CENTRE_PS` from the ADDRESS event to the centre of a CS_SYNC of 44 microseconds, `CAL_RX_PS` the time the
+// receiver takes to raise the event after the end of the access address.
+const CAL_CENTRE_PS = 18000000
+const CAL_RX_PS = 12369000
+const CAL_CENTRE_2M_PS = 11000000
+const CAL_RX_2M_PS = 6301000
+
+// The least time between `cs_arm` and the start of the run of an initiator.
+const ARM_LEAD_US = 150
+
+// Microseconds a `cs_run` of the reflector of an LE CS Test listens for the first packet; the reflector of a procedure listens for the window the plan names
+// (`CsPlan.window_us`), from the call to that long past the start.
+const LISTEN_US = 1000000
+
+// The most steps the backend takes, and the words it keeps for each (see `static CSB`).
+const MAX_STEPS = 32
+const WORDS = 33
+
+// The plan: the head is row 0 and the steps follow from row 1.  The words of the head: 0 the number of steps, 1 the role, 2 the PHY, 3 the start of the run, 4 the
+// steps done, 5 the abort reason, 6 the microseconds a reflector listens past the start, 7 the antenna paths, 8 the antenna configuration index, 9 the switching
+// time T_SW in microseconds.  The words of a step: 0 mode, 1 channel, 2 aa_i, 3 aa_r, 4 start_ns, 5 len_ns, 6 extension bits, 7 flags (1 done, bit 8 access
+// address found, bits 16 to 23 the RSSI), 8 the ADDRESS instant of the packet received (reflector: from the ADDRESS event of the first packet), 9 the amount of the
+// acquisition with its end event in bit 16, 10 to 18 the nine words of the acquisition (reflector, mode 1: the packet received), 19 PCT16 of the first tone slot (a
+// reflector's reply: the instant of its ADDRESS event; an initiator's packet sent: the same from the start of the packet), 20 MAGPHASEMEAN (initiator, mode 1: the
+// ADDRESS instant of the packet received), 21 FFOEST, 22 FREQOFFSET, 23 the amount of the second acquisition and 24 to 32 its words (initiator, mode 1: the packet
+// received); the word 26 holds the antenna path permutation index of the step, and in a step of mode 2 the word 27 + `j` - 1 holds PCT16 of the tone slot `j` from 1
+// on, and the word 32 a bit for each slot measured (slot 0 is the word 19).
+static CSB : [u8; 4356]
+
+// The packets: CS_SYNC (the S1 field holds the trailer) and the receive buffer; the RTT acquisition buffer.
+static CS_SYNC : [u8; 16]
+
+// The peer's frequency actuation error table of the plan armed last (`CsPlan.fae_peer`), one signed octet in 1/32 ppm for each of the 72 channels, zero when the plan
+// has none.  The register CSTONES.FAEPEER takes the value of the channel of a mode 0 step, in units of 31.25 ppb, which is 1/32 ppm.
+static FAE_TAB : [u8; 72]
+static CS_RX : [u8; 16]
+
+// The log of the antenna switches of the last step or self-test: for each of 32 events two words, the stamp of the timer after the write and the element in
+// bits 0 to 7, the level of the pins at the pad in bits 8 to 15 and the slot in bits 16 to 23; word 0 of the array counts the events.
+static ANT_LOG : [u8; 260]
+static RTT_BUF : [u8; 64]
+
+// The tunables of the bench, kept as words, 0 for the default: 0 `TONE_US`, 1 `CARRIER_LEAD_US`, 2 `REPLY_TICKS` (`REPLY_TICKS_2M` on LE 2M), 3 `CARRIER_HOLD_US`
+// (the length of the carrier past the start of the block; the default is `carrier_hold_us`), 4 `MODE0_TONE_US` (`MODE0_TONE_US_2M`), 5 the shift in ticks (signed) of the
+// initiator's tone from the start of its step, 6 the shift in ticks (signed) of the start of CSTONES from the nominal start of the reflector's tone, 8 the flags of
+// the acquisition of the RTT words (bit 0 start before RXEN, bit 1 start at ADDRESS, bit 2 start at the end of the packet, bit 3 stop at the end; default 3), 9 the
+// microseconds the reflector's receiver opens before the packet of a mode 1 step (70), 10 the role of the RTT block for the packet an initiator receives (1, the
+// reflector's), 11 the microseconds from the origin of the subevent to the ADDRESS event of the first packet as the reflector counts them (`ORIGIN_US`,
+// `ORIGIN_US_2M`), 12 the shift in microseconds (signed) of the run of CSTONES on the tone extension slot.  `tune_set` changes one; an image that never calls it
+// runs on the defaults.
+static TUNE : [u8; 64]
+
+@no_alloc
+fn tune_set(i: Int, v: Int) [hw]
+    hw.mem_write32(addr_of(TUNE) + 4 * i, v)
+
+@no_alloc
+fn tune_default(i: Int) -> Int
+    if i == 0
+        return TONE_US
+    if i == 1
+        return CARRIER_LEAD_US
+    if i == 2
+        return REPLY_TICKS
+    if i == 4
+        return MODE0_TONE_US
+    if i == 8
+        return 3
+    if i == 9
+        return 70
+    if i == 10
+        return 1
+    0
+
+@no_alloc
+fn tuned(i: Int) -> Int [hw]
+    let v = hw.mem_read32(addr_of(TUNE) + 4 * i)
+    if v == 0
+        return tune_default(i)
+    v
+
+// The tunable `i`, or `v1m` on LE 1M and `v2m` on LE 2M when it is 0.
+@no_alloc
+fn tuned_phy(i: Int, v1m: Int, v2m: Int) -> Int [hw]
+    let v = hw.mem_read32(addr_of(TUNE) + 4 * i)
+    if v != 0
+        return v
+    if word(2) == PHY_2M
+        return v2m
+    v1m
+
+// The tunable `i` as a signed number.
+@no_alloc
+fn tuned_signed(i: Int) -> Int [hw]
+    let v = hw.mem_read32(addr_of(TUNE) + 4 * i)
+    if v >= 2147483648
+        return v - 4294967296
+    v
+
+// The microseconds from the start of a CS_SYNC to the end of its access address: 8 of preamble and 32 of access address on LE 1M, 16 bits of preamble and 32 of
+// access address at 2 megabits on LE 2M.
+@no_alloc
+fn aa_end_us() -> Int [hw]
+    if word(2) == PHY_2M
+        return 24
+    40
+
+// How much earlier than on LE 1M the tone that follows a reflector's CS_SYNC of mode 0 begins on the PHY in force: both packets are 18 microseconds shorter on LE 2M.
+@no_alloc
+fn mode0_shift_us() -> Int [hw]
+    if word(2) == PHY_2M
+        return 36
+    0
+
+@no_alloc
+fn rw(off: Int, v: Int) [hw]
+    hw.mem_write32(RADIO + off, v)
+
+@no_alloc
+fn rr(off: Int) -> Int [hw]
+    hw.mem_read32(RADIO + off)
+
+@no_alloc
+fn word(i: Int) -> Int [hw]
+    hw.mem_read32(addr_of(CSB) + 4 * i)
+
+@no_alloc
+fn set_word(i: Int, v: Int) [hw]
+    hw.mem_write32(addr_of(CSB) + 4 * i, v)
+
+@no_alloc
+fn step_word(i: Int, k: Int) -> Int [hw]
+    word(WORDS * (1 + i) + k)
+
+@no_alloc
+fn set_step_word(i: Int, k: Int, v: Int) [hw]
+    set_word(WORDS * (1 + i) + k, v)
+
+// Word `j` of the row of step `k` (the bench rig prints the raw words).
+fn peek(k: Int, j: Int) -> Int [hw]
+    step_word(k, j)
+
+// The 4 bits after the access address `aa`: they continue the alternation of its last bit, the first one sent in bit 0.
+@no_alloc
+fn trailer_of(aa: Int) -> Int
+    if ((aa >>> 31) & 1) == 1
+        return 0x0A
+    0x05
+
+// The peer's frequency actuation error on the CS channel `ch`, in 1/32 ppm as a signed number, from the table the plan carried.
+// cov: skip — reads the table the plan armed into RAM that only the DK's backend owns; `ll_nrf54_cs_check.py` runs it on the DK pair
+@no_alloc
+fn fae_of(ch: Int) -> Int [hw]
+    let i = ll_cs_radio.cs_fae_index(ch)
+    if i < 0
+        return 0
+    let v = hw.mem_read8(addr_of(FAE_TAB) + i)
+    if v >= 128
+        return v - 256
+    v
+
+// Wait, bounded, for the radio to be at rest.
+@no_alloc
+fn wait_disabled() -> Bool [hw]
+    for _ in 0..200000
+        if rr(R_STATE) == 0
+            return true
+    false
+
+// The timer now, by a capture of the processor's own.
+@no_alloc
+fn now_ticks_raw() -> Int [hw]
+    hw.mem_write32(TIMER10 + T_TASKS_CAPTURE + 4 * CC_SEEN, 1)
+    hw.mem_read32(TIMER10 + T_CC + 4 * CC_SEEN)
+
+// Whether the timer has reached `t` (a tick count in 32 bits, the difference taken modulo 2**32).
+@no_alloc
+fn reached(t: Int) -> Bool [hw]
+    let d = (now_ticks_raw() - t) & 0xFFFFFFFF
+    d < 0x80000000
+
+@no_alloc
+fn wait_ticks(t: Int) [hw]
+    for _ in 0..4000000
+        if reached(t)
+            break
+
+// Take the compare registers 0 and 3 to the instants `en` and `start` (TIMER10 ticks) and connect them to TXEN and START.
+@no_alloc
+fn program_tx(en: Int, start: Int) [hw]
+    hw.mem_write32(TIMER10 + T_CC + 4 * CC_TXEN, en & 0xFFFFFFFF)
+    hw.mem_write32(TIMER10 + T_CC + 4 * CC_START, start & 0xFFFFFFFF)
+    hw.mem_write32(TIMER10 + T_PUBLISH_COMPARE + 4 * CC_TXEN, 0x80000000 | CH_TXEN)
+    hw.mem_write32(TIMER10 + T_PUBLISH_COMPARE + 4 * CC_START, 0x80000000 | CH_START)
+    hw.mem_write32(TIMER10 + T_ONESHOTEN + 4 * CC_TXEN, 1)
+    hw.mem_write32(TIMER10 + T_ONESHOTEN + 4 * CC_START, 1)
+    rw(R_SUB_TXEN, 0x80000000 | CH_TXEN)
+    rw(R_SUB_START, 0x80000000 | CH_START)
+    hw.mem_write32(DPPIC10 + 0x504, int.shl(1, CH_TXEN) | int.shl(1, CH_START))
+
+// The carrier: TXEN at `en` and DISABLE at `dis`, with no START, so the radio sends the unmodulated carrier from READY until DISABLE.
+@no_alloc
+fn program_carrier(en: Int, dis: Int) [hw]
+    hw.mem_write32(TIMER10 + T_CC + 4 * CC_TXEN, en & 0xFFFFFFFF)
+    hw.mem_write32(TIMER10 + T_CC + 4 * CC_DISABLE, dis & 0xFFFFFFFF)
+    hw.mem_write32(TIMER10 + T_PUBLISH_COMPARE + 4 * CC_TXEN, 0x80000000 | CH_TXEN)
+    hw.mem_write32(TIMER10 + T_PUBLISH_COMPARE + 4 * CC_DISABLE, 0x80000000 | CH_DISABLE)
+    hw.mem_write32(TIMER10 + T_ONESHOTEN + 4 * CC_TXEN, 1)
+    hw.mem_write32(TIMER10 + T_ONESHOTEN + 4 * CC_DISABLE, 1)
+    rw(R_SUB_TXEN, 0x80000000 | CH_TXEN)
+    rw(R_SUB_DISABLE, 0x80000000 | CH_DISABLE)
+    hw.mem_write32(DPPIC10 + 0x504, int.shl(1, CH_TXEN) | int.shl(1, CH_DISABLE))
+
+// The reply with a tone after it: TXEN at `en`, START at `start` and DISABLE at `dis`; the radio sends the packet and then, in TXIDLE, the carrier
+// until the DISABLE.
+@no_alloc
+fn program_reply(en: Int, start: Int, dis: Int) [hw]
+    program_tx(en, start)
+    hw.mem_write32(TIMER10 + T_CC + 4 * CC_DISABLE, dis & 0xFFFFFFFF)
+    hw.mem_write32(TIMER10 + T_PUBLISH_COMPARE + 4 * CC_DISABLE, 0x80000000 | CH_DISABLE)
+    hw.mem_write32(TIMER10 + T_ONESHOTEN + 4 * CC_DISABLE, 1)
+    rw(R_SUB_DISABLE, 0x80000000 | CH_DISABLE)
+    hw.mem_write32(DPPIC10 + 0x504, int.shl(1, CH_DISABLE))
+
+@no_alloc
+fn unprogram() [hw]
+    rw(R_SUB_TXEN, 0)
+    rw(R_SUB_START, 0)
+    rw(R_SUB_DISABLE, 0)
+    rw(R_SUB_RXEN, 0)
+    hw.mem_write32(DPPIC10 + 0x508, int.shl(1, CH_TXEN) | int.shl(1, CH_START) | int.shl(1, CH_DISABLE))
+
+// The ADDRESS event of the radio is captured by the timer through the DPPI (channel `CH_ADDR`, capture register `CC_ADDR`), so the instant a
+// packet's access address was received is the hardware's and not the processor's.
+@no_alloc
+fn address_capture_on() [hw]
+    rw(R_PUB_ADDRESS, 0x80000000 | CH_ADDR)
+    hw.mem_write32(TIMER10 + T_SUB_CAPTURE + 4 * CC_ADDR, 0x80000000 | CH_ADDR)
+    hw.mem_write32(DPPIC10 + 0x504, int.shl(1, CH_ADDR))
+
+// The Link Layer publishes the ADDRESS event on this channel too (`radio_nrf54.nv`: the timer captures it in register 2, and a Peripheral's anchor point is taken from it), so
+// the end of a capture gives the event back to the Link Layer: switching the publish off would leave every connection event after a run without its time.
+// cov: skip — writes a register of the radio; `ll_nrf54_cs_check.py` runs it on the DK pair (a Peripheral connection after a run shows it)
+@no_alloc
+fn address_capture_off() [hw]
+    rw(R_PUB_ADDRESS, 0x80000000 | CH_LL_ADDRESS)
+    hw.mem_write32(TIMER10 + T_SUB_CAPTURE + 4 * CC_ADDR, 0)
+    hw.mem_write32(DPPIC10 + 0x508, int.shl(1, CH_ADDR))
+
+@no_alloc
+fn address_stamp() -> Int [hw]
+    hw.mem_read32(TIMER10 + T_CC + 4 * CC_ADDR)
+
+// The radio for CS_SYNC packets of the plan: access address `aa_tx` is sent on logical address 1 and `aa_rx` received on logical address 0
+// (the reflector: `aa_tx` is `aa_r`, `aa_rx` is `aa_i`; the initiator the other way round).
+@no_alloc
+fn sync_radio(aa_tx: Int, aa_rx: Int, ch: Int) [hw]
+    // LE 1M: MODE 3 and a preamble of 8 bits; LE 2M: MODE 4 and a preamble of 16 bits (PCNF0.PLEN), as `radio_nrf54.write_phy` sets them.
+    if word(2) == PHY_2M
+        rw(R_MODE, 4)
+        rw(R_PCNF0, int.shl(4, 16) | int.shl(1, 24))
+    else
+        rw(R_MODE, 3)
+        rw(R_PCNF0, int.shl(4, 16))
+    rw(R_TIMING, 1)
+    rw(R_TXPOWER, 0x18)
+    rw(R_PCNF1, int.shl(3, 16))
+    rw(R_BASE0, int.shl(aa_rx & 0xFFFFFF, 8))
+    rw(R_BASE1, int.shl(aa_tx & 0xFFFFFF, 8))
+    rw(R_PREFIX0, (int.shr_logical(aa_rx, 24) & 0xFF) | int.shl(int.shr_logical(aa_tx, 24) & 0xFF, 8))
+    rw(R_TXADDRESS, 1)
+    rw(R_RXADDRESSES, 1)
+    rw(R_CRCCNF, 0)
+    rw(R_FREQUENCY, 2 + ch)
+    rw(R_FREQFINETUNE, 0)
+    hw.mem_write8(addr_of(CS_SYNC), trailer_of(aa_tx))
+
+// ── Antenna switching ───────────────────────────────────────────────
+
+// Port 1 of the chip (the antenna pins are the DFE pins of the radio, P1.15 to P1.18, and the board names them `cs_ant0` to `cs_ant3`).  OUTSET and OUTCLR
+// change the pins they name and leave the others; IN reads the pad.
+const P1 = 0x500D8200
+const P1_OUTSET = 0x04
+const P1_OUTCLR = 0x08
+const P1_IN = 0x0C
+const P1_DIRSET = 0x14
+const P1_PIN_CNF = 0x80
+const ANT_EVENTS = 32
+
+// The pin of port 1 that selects the antenna element `e` (0 to 3), from the board description: `cs_ant0` to `cs_ant3`, numbered 32 x port + n.
+@no_alloc
+fn ant_pin(e: Int) -> Int
+    if e == 0
+        return bsp.board.cs_ant0() & 31
+    if e == 1
+        return bsp.board.cs_ant1() & 31
+    if e == 2
+        return bsp.board.cs_ant2() & 31
+    bsp.board.cs_ant3() & 31
+
+@no_alloc
+fn ant_bit(e: Int) -> Int
+    int.shl(1, ant_pin(e))
+
+// The switching time the backend reports: `SWITCH_US` when the board carries more than one antenna element (`cs_ants`), none when it carries one.  The Controller plans
+// the steps of a procedure with the time its radio reports, whatever the peer reports, so a board with one antenna reports none.
+@no_alloc
+fn switch_us() -> Int
+    if bsp.board.cs_ants() > 1
+        return SWITCH_US
+    0
+
+@no_alloc
+fn ant_mask() -> Int
+    ant_bit(0) | ant_bit(1) | ant_bit(2) | ant_bit(3)
+
+// Make the four pins outputs at the low level, with the input buffer connected so that IN reads the pad (PIN_CNF 1: output, input buffer connected).
+@no_alloc
+fn ant_init() [hw]
+    hw.mem_write32(P1 + P1_OUTCLR, ant_mask())
+    for e in 0..4
+        hw.mem_write32(P1 + P1_PIN_CNF + 4 * ant_pin(e), 1)
+    hw.mem_write32(P1 + P1_DIRSET, ant_mask())
+    hw.mem_write32(ant_log_addr(), 0)
+
+@no_alloc
+fn ant_log_addr() -> Int
+    addr_of(ANT_LOG)
+
+// The permutation `perm` of three paths ([Vol 6] Part H, Table 4.14) as two bits for each position, the first position in the low bits, the path as an index from
+// 0 (AP1).
+@no_alloc
+fn perm3(perm: Int) -> Int
+    match perm
+        0 => 36
+        1 => 33
+        2 => 24
+        3 => 18
+        4 => 6
+        _ => 9
+
+// The same for four paths (Table 4.15).
+@no_alloc
+fn perm4(perm: Int) -> Int
+    match perm
+        0 => 228
+        1 => 225
+        2 => 216
+        3 => 210
+        4 => 198
+        5 => 201
+        6 => 180
+        7 => 177
+        8 => 156
+        9 => 147
+        10 => 135
+        11 => 141
+        12 => 108
+        13 => 99
+        14 => 120
+        15 => 114
+        16 => 78
+        17 => 75
+        18 => 39
+        19 => 45
+        20 => 27
+        21 => 30
+        22 => 54
+        _ => 57
+
+// The permutation `perm` of `n_ap` paths as two bits for each position; for two paths (Table 4.13) the order AP1 AP2 or AP2 AP1.
+@no_alloc
+fn perm_packed(n_ap: Int, perm: Int) -> Int
+    if n_ap == 2
+        if perm == 1
+            return 1
+        return 4
+    if n_ap == 3
+        return perm3(perm)
+    if n_ap == 4
+        return perm4(perm)
+    0
+
+// The antenna path at position `j` of the permutation `perm` of `n_ap` paths, as an index from 0 (AP1).
+@no_alloc
+fn perm_ap(n_ap: Int, perm: Int, j: Int) -> Int
+    (perm_packed(n_ap, perm) >>> (2 * j)) & 3
+
+// The antenna element of this device, from 0, on the antenna path `ap` (from 0) of the antenna configuration `aci` ([Vol 6] Part A, Section 5.3): in the
+// configurations 1 to 3 the initiator has the antennae and path AP1 to AP4 are its elements 1 to 4; in 4 to 6 the reflector has them; in 7 (2:2) AP1 is 1:1, AP2
+// 1:2, AP3 2:1 and AP4 2:2.  A device without the antennae of the configuration uses its one element.
+@no_alloc
+fn ant_element(role: Int, aci: Int, ap: Int) -> Int
+    if aci >= 1 and aci <= 3
+        if role == ll_cs_radio.CS_ROLE_INITIATOR
+            return ap
+        return 0
+    if aci >= 4 and aci <= 6
+        if role == ll_cs_radio.CS_ROLE_REFLECTOR
+            return ap
+        return 0
+    if aci == 7
+        if role == ll_cs_radio.CS_ROLE_INITIATOR
+            return ap >> 1
+        return ap & 1
+    0
+
+// Select the antenna element `e`: its pin high and the other three low, in two writes to port 1.  The event is logged with the stamp of the timer taken after the
+// writes, the level of the pins at the pad, and the slot `j`.
+@no_alloc
+fn ant_set(e: Int, j: Int) [hw]
+    let bit = ant_bit(e)
+    hw.mem_write32(P1 + P1_OUTSET, bit)
+    hw.mem_write32(P1 + P1_OUTCLR, ant_mask() ^ bit)
+    let stamp = now_ticks_raw()
+    let pad = hw.mem_read32(P1 + P1_IN)
+    var n = hw.mem_read32(ant_log_addr())
+    if n < ANT_EVENTS
+        var level = 0
+        for i in 0..4
+            if (pad & ant_bit(i)) != 0
+                level = level | int.shl(1, i)
+        hw.mem_write32(ant_log_addr() + 4 + 8 * n, stamp)
+        hw.mem_write32(ant_log_addr() + 8 + 8 * n, e | int.shl(level, 8) | int.shl(j, 16))
+        hw.mem_write32(ant_log_addr(), n + 1)
+
+// The switch to the antenna of slot `j` of the step in row `k`, with the plan's antenna paths (words 7 to 9 of the head: paths, configuration index, T_SW).
+@no_alloc
+fn ant_slot(k: Int, j: Int) [hw]
+    let n_ap = word(7)
+    let ap = perm_ap(n_ap, step_word(k, 26), j)
+    ant_set(ant_element(word(1), word(8), ap), j)
+
+// The microseconds one slot of a tone block takes: the switching time and the measurement period T_PM (40 microseconds).
+@no_alloc
+fn slot_us() -> Int [hw]
+    word(9) + 40
+
+// The antenna switches inside the transmit block of a step that begins at `block` (ticks): one at the start of the T_SW window of each slot.  A step with one
+// path switches nothing.
+@no_alloc
+fn tx_switches(k: Int, block: Int) [hw]
+    let n_ap = word(7)
+    if n_ap < 2
+        return
+    for j in 0..n_ap
+        wait_ticks(block + j * slot_us() * 32)
+        ant_slot(k, j)
+
+// Run the sequence of a tone block of `n_ap` paths of the antenna configuration `aci` for `role` on its own, with the permutation `perm` and the switching time `t_sw`
+// microseconds, one slot after the other from 200 microseconds on; the bench rig prints the log, whose stamps are the lateness of each event against its planned
+// instant, in ticks.  Answers the number of events.
+pub fn ant_selftest(n_ap: Int, aci: Int, role: Int, perm: Int, t_sw: Int) -> Int [hw]
+    set_word(7, n_ap)
+    set_word(8, aci)
+    set_word(9, t_sw)
+    set_word(1, role)
+    set_step_word(0, 26, perm)
+    ant_init()
+    let block = now_ticks_raw() + 200 * 32
+    for j in 0..n_ap
+        let planned = block + j * slot_us() * 32
+        wait_ticks(planned)
+        ant_slot(0, j)
+        // The stamp of the event becomes its lateness: ticks from the planned instant to the stamp taken after the writes.
+        let at = ant_log_addr() + 4 + 8 * j
+        hw.mem_write32(at, (hw.mem_read32(at) - planned) & 0xFFFFFFFF)
+    hw.mem_read32(ant_log_addr())
+
+// Word `w` of event `i` of the log.
+pub fn ant_log(i: Int, w: Int) -> Int [hw]
+    hw.mem_read32(ant_log_addr() + 4 + 8 * i + 4 * w)
+
+// ── CSTONES ─────────────────────────────────────────────────────────
+
+// Set up the tone processing for `nsamples` samples: the mode (1 phase, 2 frequency, 3 both), the coefficient 2**20 / nsamples and the
+// filter on, as the SoftDevice Controller sets them (76 samples for a tone slot, 156 for the tone of mode 0).
+@no_alloc
+fn cstones_cfg(mode: Int, nsamples: Int) [hw]
+    rw(R_CS_MODE, mode)
+    rw(R_CS_NUMSAMPLES, nsamples)
+    rw(R_CS_COEFF, 1048576 / nsamples)
+    rw(R_CS_DOWNSAMPLE, 1)
+    rw(R_CS_PHASESHIFT, 0)
+
+// Bring the block to the state in which a start runs.  The receiver is on (the samples flow 30 microseconds after READY).  A start that follows
+// a run is the acknowledge and runs nothing, so: start; if the block ended (it was ready, and has run) acknowledge it.
+@no_alloc
+fn cstones_sync() [hw]
+    wait_ticks(now_ticks_raw() + 30 * 32)
+    rw(R_EVENTS_CSTONESEND, 0)
+    rw(R_TASKS_CSTONESSTART, 1)
+    let end = now_ticks_raw() + 100 * 32
+    var ended = false
+    for _ in 0..100000
+        if rr(R_EVENTS_CSTONESEND) != 0
+            ended = true
+            break
+        if reached(end)
+            break
+    if ended
+        rw(R_TASKS_CSTONESSTART, 1)
+
+// Wait for the end of a run, bounded by `us` microseconds; true when it came.
+@no_alloc
+fn cstones_wait(us: Int) -> Bool [hw]
+    let end = now_ticks_raw() + us * 32
+    for _ in 0..100000
+        if rr(R_EVENTS_CSTONESEND) != 0
+            return true
+        if reached(end)
+            break
+    false
+
+// ── The RTT block ───────────────────────────────────────────────────
+
+// The early frame sync delay of the RTT block in cycles: 256 on LE 1M and 64 on LE 2M (the datasheet's figures, which the SoftDevice Controller writes as well).
+@no_alloc
+fn efs_delay() -> Int [hw]
+    if word(2) == PHY_2M
+        return 64
+    256
+
+// Enable the RTT block as `role` (0 initiator, 1 reflector) with the acquisition into the buffer.
+@no_alloc
+fn rtt_on(role: Int) [hw]
+    for i in 0..9
+        hw.mem_write32(addr_of(RTT_BUF) + 4 * i, 0xDEADBEEF)
+    rw(R_RTTCONFIG, int.shl(efs_delay(), 8) | 3 | int.shl(role, 2))
+    rw(R_AUXCNF, 7)
+    rw(R_AUXPTR, addr_of(RTT_BUF))
+    rw(R_AUXMAX, 9)
+    rw(R_AUXEN, 1)
+    rw(R_EVENTS_AUXEND, 0)
+
+@no_alloc
+fn rtt_off() [hw]
+    rw(R_AUXEN, 0)
+    rw(R_RTTCONFIG, 0)
+
+// Keep the acquisition into the words `at` (the amount at `at`, the nine words after it) of the row of step `k`.
+@no_alloc
+fn rtt_keep(k: Int, at: Int) [hw]
+    set_step_word(k, at, rr(R_AUXAMOUNT) | int.shl(rr(R_EVENTS_AUXEND), 16))
+    for i in 0..9
+        set_step_word(k, at + 1 + i, hw.mem_read32(addr_of(RTT_BUF) + 4 * i))
+
+// Take the results of a run of CSTONES into the row of step `k`: PCT16, MAGPHASEMEAN, FFOEST and FREQOFFSET.
+@no_alloc
+fn cstones_keep(k: Int) [hw]
+    set_step_word(k, 19, rr(R_CS_PCT16))
+    set_step_word(k, 20, rr(R_CS_MAGPHASE))
+    set_step_word(k, 21, rr(R_CS_FFOEST))
+    set_step_word(k, 22, rr(R_CS_FREQOFFSET))
+
+// The results of the run on the slot `j` of a tone block into the row of step `k`: slot 0 as `cstones_keep` leaves it (PCT16 in the word 19), the others PCT16 in the
+// word 26 + `j`, and bit `j` of the word 32 says the slot was measured.  The slots are the antenna paths in order and then the tone extension slot.
+@no_alloc
+fn slot_keep(k: Int, j: Int) [hw]
+    if j == 0
+        cstones_keep(k)
+    else
+        set_step_word(k, 26 + j, rr(R_CS_PCT16))
+    set_step_word(k, 32, step_word(k, 32) | int.shl(1, j))
+
+// Measure the tone block of the other device in the step in row `k`: a run of CSTONES for each antenna path and, when `ext`, for the tone extension slot after the
+// paths.  The first tone starts at `first_run` (ticks, 4 microseconds into the slot, after the switching time); each next slot is `slot_us` later.  The receiver
+// switches to its antenna of the slot at the start of the slot's T_SW window when the step has more than one path.  The block takes a start only after an
+// acknowledge, so every run is followed by one; the first run is the caller's to have left the block ready.
+@no_alloc
+fn tone_block_rx(k: Int, first_run: Int, ext: Bool) [hw]
+    let n_ap = word(7)
+    for j in 0..5
+        if j > n_ap or (j == n_ap and not ext)
+            break
+        var at = first_run + j * slot_us() * 32
+        if j == n_ap
+            at = at + tuned_signed(12) * 32
+        if n_ap > 1 and j < n_ap
+            wait_ticks(at - (word(9) + 4) * 32)
+            ant_slot(k, j)
+        wait_ticks(at)
+        rw(R_EVENTS_CSTONESEND, 0)
+        rw(R_TASKS_CSTONESSTART, 1)
+        if cstones_wait(80)
+            slot_keep(k, j)
+        rw(R_TASKS_CSTONESSTART, 1)
+
+// How long the carrier of a tone block lasts past the nominal start of the block, in microseconds: every slot of the block (the paths and the extension slot) and
+// 15 microseconds, which is 95 for one path with no switching time.  The tunable 3 replaces it.
+@no_alloc
+fn carrier_hold_us() -> Int [hw]
+    let v = hw.mem_read32(addr_of(TUNE) + 12)
+    if v != 0
+        return v
+    (word(7) + 1) * slot_us() + 15
+
+// ── The reflector ───────────────────────────────────────────────────
+
+// The reflector's step of mode 1: the initiator's packet is received on the channel of the step with the RTT block enabled as the reflector,
+// the answer follows `tuned(2)` ticks after its ADDRESS event, and the words the acquisition wrote are kept in the row of the step.  `a0` is the
+// ADDRESS event of the first packet of the subevent.  True when both packets went.
+fn rtt_reflect(k: Int, a0: Int) -> Bool [hw]
+    let first = a0 - aa_end_us() * 32 + ((step_word(k, 4) - step_word(0, 4)) * 32) / 1000
+    sync_radio(step_word(k, 3), step_word(k, 2), step_word(k, 1))
+    rtt_on(1)
+    rw(R_EVENTS_ADDRESS, 0)
+    rw(R_EVENTS_DISABLED, 0)
+    rw(R_PACKETPTR, addr_of(CS_RX))
+    rw(R_SHORTS, SH_READY_START | SH_ADDRESS_RSSISTART | SH_PHYEND_DISABLE)
+    wait_ticks(first - tuned(9) * 32)
+    if (tuned(8) & 1) != 0
+        rw(R_TASKS_AUXSTART, 1)
+    rw(R_TASKS_RXEN, 1)
+    var heard = false
+    let limit = first + 120 * 32
+    for _ in 0..400000
+        if rr(R_EVENTS_ADDRESS) != 0
+            heard = true
+            break
+        if reached(limit)
+            break
+    if not heard
+        rw(R_SHORTS, 0)
+        rw(R_TASKS_DISABLE, 1)
+        let _w = wait_disabled()
+        rtt_off()
+        return false
+    let seen = address_stamp()
+    set_step_word(k, 8, (seen - a0) & 0xFFFFFFFF)
+    if (tuned(8) & 2) != 0
+        rw(R_TASKS_AUXSTART, 1)
+    for _ in 0..100000
+        if rr(R_EVENTS_DISABLED) != 0
+            break
+    if (tuned(8) & 4) != 0
+        rw(R_TASKS_AUXSTART, 1)
+    rw(R_SHORTS, SH_PHYEND_DISABLE)
+    rw(R_PACKETPTR, addr_of(CS_SYNC))
+    rw(R_EVENTS_DISABLED, 0)
+    let reply = seen + tuned_phy(2, REPLY_TICKS, REPLY_TICKS_2M)
+    program_tx(reply - RAMP_US * 32, reply)
+    for _ in 0..400000
+        if rr(R_EVENTS_DISABLED) != 0
+            break
+    unprogram()
+    set_step_word(k, 19, (address_stamp() - a0) & 0xFFFFFFFF)
+    if (tuned(8) & 8) != 0
+        rw(R_TASKS_AUXSTOP, 1)
+    rtt_keep(k, 9)
+    rtt_off()
+    set_step_word(k, 7, 1)
+    true
+
+// Run the plan as the reflector.  Answers the reason the subevent stopped, 0 when it ran: 2 when no packet came, 0xF for a fault, and the
+// number of steps done in word 4.
+fn reflect(var air: Nrf54Air, listen_until: Int) -> Int [hw, mutate]
+    let n = word(0)
+    set_word(4, 0)
+    set_word(5, 0)
+    if n < 1 or step_word(0, 0) != 0
+        return 0xF
+    sync_radio(step_word(0, 3), step_word(0, 2), step_word(0, 1))
+    // Listen: the receiver starts the packet itself, and the shortcut disables it after the packet.
+    address_capture_on()
+    rw(R_EVENTS_ADDRESS, 0)
+    rw(R_EVENTS_DISABLED, 0)
+    rw(R_PACKETPTR, addr_of(CS_RX))
+    rw(R_SHORTS, SH_READY_START | SH_ADDRESS_RSSISTART | SH_PHYEND_DISABLE)
+    rw(R_TASKS_RXEN, 1)
+    // The tone processing takes a start only when it is ready: bring it there while the receiver is up.
+    cstones_cfg(1, 76)
+    for _ in 0..100000
+        if rr(R_EVENTS_READY) != 0
+            break
+    cstones_sync()
+    var heard = false
+    for _ in 0..8000000
+        if rr(R_EVENTS_ADDRESS) != 0
+            heard = true
+            break
+        if (air.now_us() >= listen_until)
+            break
+    if not heard
+        rw(R_SHORTS, 0)
+        rw(R_TASKS_DISABLE, 1)
+        let _w = wait_disabled()
+        address_capture_off()
+        return 2
+    let rssi = rr(R_RSSISAMPLE) & 0x7F
+    let a0 = address_stamp()
+    // The answer to the mode 0 packet.
+    for _ in 0..100000
+        if rr(R_EVENTS_DISABLED) != 0
+            break
+    rw(R_PACKETPTR, addr_of(CS_SYNC))
+    rw(R_EVENTS_DISABLED, 0)
+    let reply = a0 + tuned_phy(2, REPLY_TICKS, REPLY_TICKS_2M)
+    // The packet, then the carrier of the mode 0 tone: DISABLE `tuned(4)` microseconds after the start of the packet.
+    rw(R_SHORTS, 0)
+    program_reply(reply - RAMP_US * 32, reply, reply + tuned_phy(4, MODE0_TONE_US, MODE0_TONE_US_2M) * 32)
+    for _ in 0..400000
+        if rr(R_EVENTS_DISABLED) != 0
+            break
+    unprogram()
+    set_step_word(0, 7, 1 | 256 | int.shl(rssi, 16))
+    set_word(4, 1)
+    // The steps after the first.
+    for k in 1..MAX_STEPS
+        if k >= n
+            break
+        let mode = step_word(k, 0)
+        if mode == 1
+            if not rtt_reflect(k, a0)
+                set_word(5, 0xF)
+                break
+            set_word(4, k + 1)
+            continue
+        if mode != 2
+            continue
+        rw(R_FREQUENCY, 2 + step_word(k, 1))
+        rw(R_EVENTS_DISABLED, 0)
+        rw(R_SHORTS, 0)
+        // The initiator's tone begins at `s`, the start the plan gives the step counted from the start of the subevent (190 microseconds
+        // before the ADDRESS event of the first packet): receive it over 76 samples.
+        let s = a0 - tuned_phy(11, ORIGIN_US, ORIGIN_US_2M) * 32 + (step_word(k, 4) * 32) / 1000
+        rw(R_PACKETPTR, addr_of(CS_RX))
+        cstones_cfg(1, 76)
+        wait_ticks(s - 70 * 32)
+        rw(R_EVENTS_READY, 0)
+        rw(R_TASKS_RXEN, 1)
+        set_step_word(k, 32, 0)
+        // The paths of the initiator's block.  Its extension slot is not measured: the SoftDevice Controller's extension tone reads at 0.69 of the amplitude of its
+        // first slot and with a phase that turns from step to step (section 8 of the bring-up page), so the reflector reports the slot as not available.
+        tone_block_rx(k, s + tuned(5) * 32 + (word(9) + 4) * 32, false)
+        let at = a0 + (step_word(k, 4) * 32) / 1000 + tuned(0) * 32
+        program_carrier(at - (tuned(1) + 40) * 32, at + carrier_hold_us() * 32)
+        tx_switches(k, at)
+        var ok = false
+        for _ in 0..400000
+            if rr(R_EVENTS_DISABLED) != 0
+                ok = true
+                break
+        if not ok
+            rw(R_TASKS_DISABLE, 1)
+            let _x = wait_disabled()
+            set_word(5, 0xF)
+            break
+        set_step_word(k, 7, 1)
+        set_word(4, k + 1)
+    unprogram()
+    address_capture_off()
+    rw(R_SHORTS, 0)
+    0
+
+// ── The initiator ───────────────────────────────────────────────────
+
+// The flags word of a step: done, the access address found (bit 8) and the signal strength in bits 16 to 23.
+@no_alloc
+fn flags_of(heard: Bool, rssi: Int) -> Int
+    var f = 1 | int.shl(rssi, 16)
+    if heard
+        f = f | 256
+    f
+
+// The initiator's step of mode 0: the packet at `s` (the instant of its start), the reflector's packet received from `s` + 120 microseconds
+// and its tone measured for the frequency offset by CSTONES (156 samples from `s` + 250 microseconds).  True when the packet came.
+fn init_mode0(k: Int, s: Int) -> Bool [hw]
+    sync_radio(step_word(k, 2), step_word(k, 3), step_word(k, 1))
+    rw(R_PACKETPTR, addr_of(CS_SYNC))
+    rw(R_SHORTS, SH_PHYEND_DISABLE)
+    rw(R_EVENTS_DISABLED, 0)
+    program_tx(s - 48 * 32, s)
+    for _ in 0..400000
+        if rr(R_EVENTS_DISABLED) != 0
+            break
+    unprogram()
+    rw(R_PACKETPTR, addr_of(CS_RX))
+    rw(R_EVENTS_ADDRESS, 0)
+    rw(R_SHORTS, SH_READY_START | SH_ADDRESS_RSSISTART)
+    cstones_cfg(2, 156)
+    // The block takes the peer's frequency actuation error of the channel into the estimate of the frequency offset of mode 0.
+    rw(R_CS_FAEPEER, fae_of(step_word(k, 1)) & 0xFF)
+    wait_ticks(s + 120 * 32)
+    rw(R_TASKS_RXEN, 1)
+    var heard = false
+    let limit = s + 300 * 32
+    for _ in 0..400000
+        if rr(R_EVENTS_ADDRESS) != 0
+            heard = true
+            break
+        if reached(limit)
+            break
+    let rssi = rr(R_RSSISAMPLE) & 0x7F
+    if heard
+        wait_ticks(s + (250 - mode0_shift_us()) * 32)
+        rw(R_EVENTS_CSTONESEND, 0)
+        rw(R_TASKS_CSTONESSTART, 1)
+        if cstones_wait(100)
+            cstones_keep(k)
+        rw(R_TASKS_CSTONESSTART, 1)
+    rw(R_SHORTS, 0)
+    rw(R_TASKS_DISABLE, 1)
+    let _w = wait_disabled()
+    set_step_word(k, 7, flags_of(heard, rssi))
+    heard
+
+// The initiator's step of mode 1: the packet at `s` with the RTT block as the initiator and the reflector's packet from `s` + 120 microseconds;
+// the words of both acquisitions are kept.  True when the reflector's packet came.
+fn init_mode1(k: Int, s: Int) -> Bool [hw]
+    sync_radio(step_word(k, 2), step_word(k, 3), step_word(k, 1))
+    rtt_on(0)
+    rw(R_PACKETPTR, addr_of(CS_SYNC))
+    rw(R_SHORTS, SH_PHYEND_DISABLE)
+    rw(R_EVENTS_DISABLED, 0)
+    if (tuned(8) & 1) != 0
+        rw(R_TASKS_AUXSTART, 1)
+    program_tx(s - 48 * 32, s)
+    for _ in 0..400000
+        if rr(R_EVENTS_DISABLED) != 0
+            break
+    unprogram()
+    set_step_word(k, 19, (address_stamp() - s) & 0xFFFFFFFF)
+    rtt_keep(k, 9)
+    // The block is brought up again for the packet that comes back; tunable 10 says as which role (0 initiator, 1 reflector).
+    rtt_on(tuned(10) & 1)
+    rw(R_PACKETPTR, addr_of(CS_RX))
+    rw(R_EVENTS_ADDRESS, 0)
+    rw(R_EVENTS_DISABLED, 0)
+    rw(R_SHORTS, SH_READY_START | SH_ADDRESS_RSSISTART | SH_PHYEND_DISABLE)
+    wait_ticks(s + 120 * 32)
+    if (tuned(8) & 1) != 0
+        rw(R_TASKS_AUXSTART, 1)
+    rw(R_TASKS_RXEN, 1)
+    var heard = false
+    let limit = s + 300 * 32
+    for _ in 0..400000
+        if rr(R_EVENTS_ADDRESS) != 0
+            heard = true
+            break
+        if reached(limit)
+            break
+    let rssi = rr(R_RSSISAMPLE) & 0x7F
+    if heard
+        set_step_word(k, 20, (address_stamp() - s) & 0xFFFFFFFF)
+        if (tuned(8) & 2) != 0
+            rw(R_TASKS_AUXSTART, 1)
+        for _ in 0..100000
+            if rr(R_EVENTS_DISABLED) != 0
+                break
+        if (tuned(8) & 4) != 0
+            rw(R_TASKS_AUXSTART, 1)
+    else
+        rw(R_SHORTS, 0)
+        rw(R_TASKS_DISABLE, 1)
+        let _w = wait_disabled()
+    if (tuned(8) & 8) != 0
+        rw(R_TASKS_AUXSTOP, 1)
+    rtt_keep(k, 23)
+    rtt_off()
+    set_step_word(k, 7, flags_of(heard, rssi))
+    heard
+
+// The initiator's step of mode 2: the carrier from 20 microseconds before `s` to 95 microseconds after it, then the receiver on the same
+// channel and the reflector's tone, which begins 230 microseconds after `s`, measured by CSTONES over 76 samples.
+fn init_mode2(k: Int, s: Int) -> Bool [hw]
+    sync_radio(step_word(k, 2), step_word(k, 3), step_word(k, 1))
+    rw(R_SHORTS, 0)
+    rw(R_EVENTS_DISABLED, 0)
+    let t = s + tuned_signed(5)
+    set_step_word(k, 32, 0)
+    rw(R_PACKETPTR, addr_of(CS_RX))
+    cstones_cfg(1, 76)
+    // The carrier ends in RXEN, not in DISABLE: the radio goes from TXIDLE to the receiver and the synthesizer is not restarted, so the
+    // phase of the tone received is that of the tone sent (a restart makes the phase of every hop depend on the instants of the enable).
+    rw(R_EVENTS_READY, 0)
+    program_carrier(t - (tuned(1) + 40) * 32, t + carrier_hold_us() * 32)
+    rw(R_SUB_DISABLE, 0)
+    rw(R_SUB_RXEN, 0x80000000 | CH_DISABLE)
+    tx_switches(k, t)
+    wait_ticks(t + carrier_hold_us() * 32 + 60 * 32)
+    unprogram()
+    // The paths of the reflector's block, which begins 230 microseconds after the start of the step, and its extension slot, when the plan says the slot carries a
+    // tone.
+    tone_block_rx(k, s + 228 * 32 + tuned_signed(6) + word(9) * 32, (step_word(k, 6) & 1) != 0)
+    let ok = (step_word(k, 32) & 1) != 0
+    rw(R_TASKS_DISABLE, 1)
+    let _w = wait_disabled()
+    if ok
+        set_step_word(k, 7, 1)
+    ok
+
+// Run the plan as the initiator from the start `t0`, in ticks.  Answers the reason the subevent stopped, 0 when it ran.
+fn initiate(t0: Int) -> Int [hw]
+    let n = word(0)
+    set_word(4, 0)
+    set_word(5, 0)
+    if n < 1 or step_word(0, 0) != 0
+        return 0xF
+    // The block takes a start only when it is ready: bring it there with the receiver on.
+    sync_radio(step_word(0, 2), step_word(0, 3), step_word(0, 1))
+    rw(R_PACKETPTR, addr_of(CS_RX))
+    rw(R_SHORTS, 0)
+    cstones_cfg(2, 156)
+    rw(R_EVENTS_READY, 0)
+    rw(R_TASKS_RXEN, 1)
+    for _ in 0..100000
+        if rr(R_EVENTS_READY) != 0
+            break
+    cstones_sync()
+    rw(R_TASKS_DISABLE, 1)
+    let _w = wait_disabled()
+    address_capture_on()
+    // Step 0 is the packet that opens the subevent.
+    let org = t0 & 0xFFFFFFFF
+    let s0 = org + (step_word(0, 4) * 32) / 1000
+    if not init_mode0(0, s0)
+        address_capture_off()
+        return 2
+    set_word(4, 1)
+    for k in 1..MAX_STEPS
+        if k >= n
+            break
+        let s = org + (step_word(k, 4) * 32) / 1000
+        let mode = step_word(k, 0)
+        var ok = true
+        if mode == 1
+            ok = init_mode1(k, s)
+        else if mode == 2
+            ok = init_mode2(k, s)
+        if not ok
+            rw(R_TASKS_DISABLE, 1)
+            let _x = wait_disabled()
+        set_word(4, k + 1)
+    unprogram()
+    address_capture_off()
+    rw(R_SHORTS, 0)
+    0
+
+// The first word of the acquisition of the packet a step received, in the row of the step: 10 for the reflector, 24 for the initiator.
+@no_alloc
+fn rtt_words(reflector: Bool) -> Int
+    if reflector
+        return 10
+    24
+
+// A 32-bit word of the rows as a signed number.
+@no_alloc
+fn signed32(v: Int) -> Int
+    if v >= 2147483648
+        return v - 4294967296
+    v
+
+// Whether the three words of the acquisition at `at` in the row of step `k` are a record of the RTT block (its first word is 0x8000 and a 15-bit count; the
+// words the DMA did not write hold 0xDEADBEEF).
+// cov: skip — reads the rows only the DK's backend writes; `ll_nrf54_cs_check.py` runs it on the DK pair
+@no_alloc
+fn rtt_record(k: Int, at: Int) -> Bool [hw]
+    (step_word(k, at) >>> 16) == 0x8000 and (step_word(k, at + 1) >>> 16) != 0
+
+// The time of arrival of a CS_SYNC less the instant of its ADDRESS event, in picoseconds, from the record at `at` in the row of step `k`.  A record holds three
+// words: a count (the low 16 bits of the first word, a counter of the block that this backend does not use), then three correlation values: a and b in the
+// halves of the second word and c in the low half of the third, and in the high half of the third the square of an amplitude index (a is about 495 times the
+// index).  b and c are the correlation a sample before and a sample after the instant a, the peak.  The correlation is a triangle, so the arrival lies
+// (c - b) / a of the half width after the ADDRESS event's instant; the half width, 559 ns, is the slope the SoftDevice Controller's time differences gave
+// (section 8 of the bring-up page).  The result is limited to 15 per cent of the half width: beyond it the three values do not describe a peak.
+// cov: skip — arithmetic on the rows only the DK's backend writes; `ll_nrf54_cs_check.py` runs it on the DK pair
+@no_alloc
+fn fine_ps(k: Int, at: Int) -> Int [hw]
+    let w1 = step_word(k, at + 1)
+    let a = w1 >>> 16
+    let b = w1 & 0xFFFF
+    let c = step_word(k, at + 2) & 0xFFFF
+    if a == 0
+        return 0
+    var d = c - b
+    let lim = (a * 15) / 100
+    if d > lim
+        d = lim
+    if d < 0 - lim
+        d = 0 - lim
+    (FINE_PS * d) / a
+
+impl CsRadio[hw, mutate] for Nrf54Air
+    // The radio takes part in Channel Sounding in either role (the header of this file says what runs).
+    fn supports_cs(var self) -> Bool [hw, mutate]
+        true
+
+    // Both roles, modes 0 to 2, access address only, LE 1M (and LE 2M where the board says so: `cs_sync_2m`), the antenna elements the board carries (`cs_ants`; with
+    // more than one, the switching time of 10 microseconds), and the mandatory timings.  The round trip time of the access address is declared with the 150 ns class
+    // and 30 exchanges: the spread of a step against the SoftDevice Controller is about 20 ns (section 8 of the bring-up page), so the mean of 30 steps is known to
+    // about 4 ns.  `no_fae` is set: the backend measured no table of frequency actuation errors (`cs_fae` answers zero for every channel), so a peer is not offered one
+    // (LL_CS_FAE_RSP is 73 octets long as well).  The elements are selected by the pins the board names (`cs_ant0` to `cs_ant3`); the Controller's build key
+    // `ctl_cs_ant` limits what is reported to the Host.
+    fn cs_caps(var self) -> CsCaps [hw, mutate]
+        CsCaps { supported: true,
+            roles: ll_cs_radio.CS_ROLES_REFLECTOR | ll_cs_radio.CS_ROLES_INITIATOR,
+            modes: 0,
+            rtt_types: 1,
+            phys: 1 | (bsp.board.cs_sync_2m() << 1),
+            ant_elements: bsp.board.cs_ants(),
+            max_paths: bsp.board.cs_ants(),
+            t_ip1: 0,
+            t_ip2: 0,
+            t_fcs: 0,
+            t_pm: 0,
+            t_sw_us: switch_us(),
+            t_sw_ipt_us: 0,
+            t_ip2_ipt: 0,
+            snr_mask: 0,
+            no_fae: true,
+            ch3c: false,
+            sounding_pct: false,
+            ipt: false,
+            rtt_per_phy: false,
+            tq: false,
+            nadm_sound: 0,
+            nadm_rand: 0,
+            rtt_cap: 0,
+            n_aa: 30,
+            n_sound: 0,
+            n_rand: 0,
+            n_2m_aa: 0,
+            n_2m_sound: 0,
+            n_2m_rand: 0 }
+
+    // The delays between the instant a time stamp is taken and the centre of the CS_SYNC at the antenna port.  The stamps are the instants of the ADDRESS events (the
+    // end of the access address), 18 microseconds after the centre of a packet of 44 microseconds on LE 1M (8 of preamble, 32 of access address, 4 of trailer) and 11 after
+    // the centre of a packet of 26 on LE 2M: a departure is the stamp less that, an arrival the stamp less that and less the time the receiver takes to raise the event.
+    // That time, 12.369 microseconds on LE 1M and 6.301 on LE 2M (the early frame sync delay of the RTT block, 8 and 2 microseconds, is part of it), was fitted with
+    // the SoftDevice Controller as the reference in both roles (section 8 of the bring-up page): its time differences are zero when the packets are 194 and 176
+    // microseconds apart, the nominal T_SY_CENTER_DELTA, and the fit makes the round trip time of the two boards at the bench equal to the phase-based figure of the
+    // same pair, 0.59 m (the Novo as initiator, coherence 1.00).  It includes the distance of the two boards, which was not measured, and the fixed delays of the SoftDevice Controller; it is an offset
+    // fitted at one separation, not a delay measured on a conducted link.
+    fn cs_cal(var self) -> CsCal [hw, mutate]
+        CsCal { tx_1m_ps: 0 - CAL_CENTRE_PS,
+            tx_2m_ps: 0 - CAL_CENTRE_2M_PS,
+            tx_2bt_ps: 0,
+            rx_1m_ps: CAL_CENTRE_PS + CAL_RX_PS,
+            rx_2m_ps: CAL_CENTRE_2M_PS + CAL_RX_2M_PS,
+            rx_2bt_ps: 0,
+            tone_ps: 0,
+            distance_offset_cm: 0 }
+
+    // `arm_lead_us`: the registers are programmed in a few microseconds, and the initiator brings CSTONES to its ready state first, about 150
+    // microseconds (a reflector needs none).  `rx_window_us`: the receiver is ready 40 microseconds after RXEN.  `max_run_us`: 32 steps of 483 microseconds.
+    fn cs_timing(var self) -> CsTiming [hw, mutate]
+        CsTiming { arm_lead_us: ARM_LEAD_US,
+            rx_window_us: 100,
+            turn_us: 500,
+            finish_us: 100,
+            max_steps: MAX_STEPS,
+            max_run_us: 16000 }
+
+    // Keep the head of the plan: either role on LE 1M, access address only, the mandatory timings.
+    fn cs_arm(var self, var plan: CsPlan, t0_us: Int) -> Int [hw, mutate]
+        let role = plan.role as Int
+        if role != ll_cs_radio.CS_ROLE_REFLECTOR and role != ll_cs_radio.CS_ROLE_INITIATOR
+            return ll_cs_radio.CS_UNSUPPORTED
+        if ((plan.phy as Int) != 1 and (plan.phy as Int) != PHY_2M) or (plan.rtt as Int) != 0
+            return ll_cs_radio.CS_UNSUPPORTED
+        // One to four antenna paths; the switching time is none or the 10 microseconds the backend reports, and more than one path needs the time to switch in.
+        let paths = plan.n_ap as Int
+        let t_sw = plan.t_sw_us as Int
+        if paths < 1 or paths > 4 or (t_sw != 0 and t_sw != SWITCH_US) or (paths > 1 and t_sw != SWITCH_US)
+            return ll_cs_radio.CS_UNSUPPORTED
+        if (plan.t_ip1_us as Int) != 145 or (plan.t_ip2_us as Int) != 145 or (plan.t_fcs_us as Int) != 150 or (plan.t_pm_us as Int) != 40
+            return ll_cs_radio.CS_UNSUPPORTED
+        if (plan.n_steps as Int) > MAX_STEPS
+            return ll_cs_radio.CS_RESOURCES
+        // The initiator's work before its first packet (the receiver on, the tone processing brought to its ready state: about 150 microseconds) must fit between the
+        // call and the packet, which is sent 150 microseconds after the start; the reflector opens its receiver at once and needs no lead.
+        var lead = ARM_LEAD_US
+        if role == ll_cs_radio.CS_ROLE_REFLECTOR
+            lead = 0
+        if t0_us - self.now_us() < lead
+            return ll_cs_radio.CS_LATE
+        for j in 0..ll_cs_radio.CS_FAE_COUNT
+            var v = 0
+            if j < plan.fae_peer.len()
+                v = plan.fae_peer[j] as Int & 0xFF
+            hw.mem_write8(addr_of(FAE_TAB) + j, v)
+        // A reflector of a procedure listens for the window the plan names past the start; the peer of a test starts when its Host says so, and the receiver waits for it.
+        var listen = LISTEN_US
+        if plan.test == 0 and plan.window_us > 0
+            listen = plan.window_us as Int
+        set_word(6, listen)
+        set_word(0, plan.n_steps as Int)
+        set_word(1, role)
+        set_word(2, plan.phy as Int)
+        set_word(3, t0_us)
+        set_word(7, paths)
+        set_word(8, plan.aci as Int)
+        set_word(9, plan.t_sw_us as Int)
+        if paths > 1
+            ant_init()
+        ll_cs_radio.CS_OK
+
+    fn cs_load(var self, i: Int, var step: CsStep) -> Int [hw, mutate]
+        if i < 0 or i >= word(0)
+            return ll_cs_radio.CS_UNSUPPORTED
+        if (step.mode as Int) != 0 and (step.mode as Int) != 1 and (step.mode as Int) != 2
+            return ll_cs_radio.CS_UNSUPPORTED
+        for j in 0..WORDS
+            set_step_word(i, j, 0)
+        set_step_word(i, 0, step.mode as Int)
+        set_step_word(i, 1, step.ch as Int)
+        set_step_word(i, 2, step.aa_i as Int)
+        set_step_word(i, 3, step.aa_r as Int)
+        set_step_word(i, 4, step.start_ns as Int)
+        set_step_word(i, 5, step.len_ns as Int)
+        var ext = 0
+        if step.ext_i
+            ext = 2
+        if step.ext_r
+            ext = ext | 1
+        set_step_word(i, 6, ext)
+        set_step_word(i, 26, step.perm as Int)
+        ll_cs_radio.CS_OK
+
+    fn cs_run(var self, var raw: CsRaw) -> Int [hw, mutate]
+        var abort = 0
+        if word(1) == ll_cs_radio.CS_ROLE_INITIATOR
+            abort = initiate((word(3) * 32) & 0xFFFFFFFF)
+        else
+            abort = reflect(var self, word(3) + word(6))
+        raw.n_done = word(4) as u8
+        raw.abort = abort as u8
+        // The reference power level is not measured (the amplitude of the phase correction terms is not related to a power): not available.
+        raw.rpl_dbm = 127
+
+        raw.t_ref_us = word(3)
+        if abort != 0
+            raw.status = ll_cs_radio.CS_ABORTED as u8
+            return ll_cs_radio.CS_ABORTED
+        raw.status = ll_cs_radio.CS_OK as u8
+        ll_cs_radio.CS_OK
+
+    // The measurements of step `i`: whether it ran, the access address found and the signal strength of the packet, for the initiator the
+    // frequency offset (mode 0), and in either role the phase correction term of the tone this end measured (mode 2, the first slot): the
+    // reflector's receiver measures the initiator's tone, the initiator's the reflector's.
+    fn cs_step_raw(var self, i: Int, var out: CsStepRaw) -> Bool [hw, mutate]
+        if i < 0 or i >= word(4)
+            return false
+        let w = step_word(i, 7)
+        let reflector = word(1) == ll_cs_radio.CS_ROLE_REFLECTOR
+        out.done = (w & 1) != 0
+        out.aa_q = 2
+        if (w & 256) != 0 or (reflector and i != 0)
+            out.aa_q = 0
+        out.rssi_dbm = (0 - ((w >>> 16) & 0x7F)) as i8
+        // The one antenna element, numbered from 1 as the Antenna_ID of a step is.
+        out.ant = 1
+        let mode = step_word(i, 0)
+        if mode == 0 and not reflector
+            var f = step_word(i, 21) & 0xFFF
+            if f >= 2048
+                f = f - 4096
+            out.ffo = (((f * 25) / 4) & 0x7FFF) as u16
+        else if mode == 1 and (w & 1) != 0 and (reflector or (w & 256) != 0) and rtt_record(i, rtt_words(reflector))
+            // The words of the row: the reflector keeps the acquisition of the packet it received in the words 10 to 18 and the instants of the ADDRESS events of its
+            // received packet (word 8) and of its reply (word 19) from the ADDRESS event of the first packet of the subevent; the initiator keeps the acquisition of
+            // the packet it received in the words 24 to 32 and the instants of the ADDRESS events of its packet (word 19) and of the one it received (word 20) from
+            // the start of its packet.  The instants are ticks of the timer, 31.25 ns each, and the times are from the origin of the role: the ADDRESS event of
+            // the first packet for the reflector, the start of the run for the initiator.
+            var base = 0
+            var rx_word = 8
+            if not reflector
+                base = (step_word(i, 4) * 32) / 1000
+                rx_word = 20
+            out.toa_ps = (base + signed32(step_word(i, rx_word))) * TICK_PS + fine_ps(i, rtt_words(reflector))
+            out.tod_ps = (base + signed32(step_word(i, 19))) * TICK_PS
+            out.toa_valid = true
+            out.tod_valid = true
+        else if mode == 2 and (w & 1) != 0 and (step_word(i, 32) & 1) != 0
+            // The slots in order, the paths and then the extension slot; a slot not measured before the last one measured reads as none.
+            var last = 0
+            for j in 0..5
+                if (step_word(i, 32) & int.shl(1, j)) != 0
+                    last = j
+            for j in 0..last + 1
+                var t = ll_cs_radio.cs_tone_none()
+                if (step_word(i, 32) & int.shl(1, j)) != 0
+                    var pw = step_word(i, 19)
+                    if j > 0
+                        pw = step_word(i, 26 + j)
+                    var re = pw & 0xFFFF
+                    var im = (pw >>> 16) & 0xFFFF
+                    if re >= 32768
+                        re = re - 65536
+                    if im >= 32768
+                        im = im - 65536
+                    t = CsTone { i: (re / 16) as i16, q: (im / 16) as i16, tq: 0 as u8, present: true }
+                let _p = out.tones.push(t)
+        true
+
+    fn cs_abort(var self) [hw, mutate]
+        rw(R_SHORTS, 0)
+        rw(R_TASKS_DISABLE, 1)
+        unprogram()

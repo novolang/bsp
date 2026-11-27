@@ -1,0 +1,219 @@
+// board_hal_probe — calls every method of the embedded-hal-nv handles
+// on this board, through the traits, and prints one line per
+// result for tests/run.sh to check.
+//
+// The receive arms wait for bytes on the machine's UART; run.sh sends
+// them.  The block device is a file in the directory QEMU runs in,
+// which run.sh reads after the run.
+
+use core.rt
+use embedded_hal
+
+// A label and a number, written without building a string: an
+// interpolated string allocates, which the embedded tier refuses.
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+
+fn flag(b: Bool) -> Int
+    if b
+        return 1
+    return 0
+
+fn or_none(o: ?Int) -> Int
+    match o
+        Some(v) => v
+        None => -1
+
+// The length of a read, or -1 for a device that did not acknowledge.
+fn or_none_list(o: ?[u8]) -> Int
+    match o
+        Some(b) => list.len(b)
+        None => -1
+
+// I2cBus and SpiBus on a board that names no I2C or SPI driver: absent
+// hardware, where no I2C device acknowledges, an SPI transfer reads 0
+// and an SPI read answers no bytes.  Every list is built on the heap,
+// which the embedded tier admits in a `system` block.
+fn buses_part() [hw]
+    let i2c = BoardI2c { id: 0 }
+    let spi = BoardSpi { id: 0 }
+    i2c.init(100000)
+    spi.init(1000000, 0)
+    line("spi transfer=", spi.transfer(0xA5))
+    system
+        line("i2c write=", flag(i2c.write(0x48, [1 as u8, 0 as u8])))
+        line("i2c read=", or_none_list(i2c.read(0x48, 2)))
+        line("i2c write_read=", or_none_list(i2c.write_read(0x48, [0 as u8], 2)))
+        line("i2c write_reg=", flag(i2c.write_reg(0x48, 1, 0)))
+        line("i2c read_reg=", or_none(i2c.read_reg(0x48, 0)))
+        spi.write([1 as u8])
+        line("spi read len=", list.len(spi.read(2)))
+
+fn sync_part() [hw]
+    let gpio = BoardGpio { id: 0 }
+    let uart = BoardUart { id: 0 }
+    let timer = BoardTimer { id: 0 }
+
+    // Before any receive is armed the receiver is off; the read turns
+    // it on and finds nothing.
+    line("try before any arm=", or_none(uart.try_read_byte()))
+
+    uart.init(115200)
+    uart.write_byte(111)   // 'o'
+    // UartTx.write_bytes, the trait's body over write_byte: 'k', then a
+    // newline.  The list is built on the heap, which the embedded tier
+    // admits in a `system` block.
+    system
+        uart.write_bytes([107 as u8, 10 as u8])
+
+    let pin = bsp.board.led1()
+    gpio.mode(pin, 1)
+    gpio.set(pin, 1)
+    line("get after set 1=", gpio.get(pin))
+    gpio.set(pin, 0)
+    line("get after set 0=", gpio.get(pin))
+    gpio.toggle(pin)
+    line("get after toggle=", gpio.get(pin))
+
+    // An input with a pull reads the pull's level while nothing drives
+    // it, and nothing drives a pin on this machine.
+    gpio.mode(14, 2)
+    line("input with pull-up=", gpio.get(14))
+    gpio.mode(14, 3)
+    line("input with pull-down=", gpio.get(14))
+
+    let ms0 = timer.ticks_ms()
+    let us0 = timer.ticks_us()
+    timer.delay_ms(20)
+    timer.delay_us(5000)
+    let ms1 = timer.ticks_ms()
+    let us1 = timer.ticks_us()
+    line("delay ms elapsed=", ms1 - ms0)
+    line("delay us elapsed=", us1 - us0)
+    buses_part()
+
+// The two Futures the arms resolve, made before the task starts.  An
+// arm takes the caller's Future (embedded-hal-nv 0.2.0), so the arms
+// below allocate nothing and run in a `@no_alloc` function.
+let deadline_f = core.rt.future_new()
+let read_f = core.rt.future_new()
+let second_f = core.rt.future_new()
+
+// Arms the board's deadline on `deadline_f`, set back to pending first,
+// and answers the Future for the caller to await.
+@no_alloc
+fn arm_deadline(timer: BoardTimer, us: Int) -> Future [hw]
+    core.rt.future_reset(deadline_f)
+    let _armed = timer.after_us_arm(us, deadline_f)
+    deadline_f
+
+// Arms one read of the board's console input on `read_f`.
+@no_alloc
+fn arm_read(uart: BoardUart) -> Future [hw]
+    core.rt.future_reset(read_f)
+    let _armed = uart.read_arm(read_f)
+    read_f
+
+// The task prints through str.from_int, which allocates, and runs once,
+// so it is not a steady state; the arms above allocate nothing.
+@alloc_ok
+fn async_part() [hw, async]
+    let uart = BoardUart { id: 0 }
+    let timer = BoardTimer { id: 0 }
+
+    let d = arm_deadline(timer, 3000)
+    line("deadline=", core.rt.future_await(d))
+    line("deadline irqs=", timer.deadline_irqs())
+    line("deadline disarm when idle=", flag(timer.deadline_disarm()))
+    let far = arm_deadline(timer, 100000)
+    // TIMER1 is one timer, so a second arm while one is outstanding is
+    // refused.
+    line("second deadline arm=", timer.after_us_arm(100, second_f))
+    line("deadline disarm when armed=", flag(timer.deadline_disarm()))
+    // A deadline already past resolves before the arm returns.
+    core.rt.future_reset(second_f)
+    line("past deadline arm=", timer.after_us_arm(0, second_f))
+    line("past deadline=", core.rt.future_await(second_f))
+    // A deadline past TIMER1's 32-bit range is cut to it.
+    let _long = arm_deadline(timer, 1000000000)
+    line("long deadline disarm=", flag(timer.deadline_disarm()))
+
+    line("read disarm when idle=", flag(uart.read_disarm()))
+    hal.uart.write("send a byte\n")
+    let r = arm_read(uart)
+    line("read=", core.rt.future_await(r))
+    line("read irqs=", uart.read_irqs())
+
+    // UartRx, over the console input.
+    line("try with nothing waiting=", or_none(uart.try_read_byte()))
+    hal.uart.write("send two bytes\n")
+    line("read_byte=", uart.read_byte())
+    var got = -1
+    for _i in 0..2000000
+        if got < 0
+            got = or_none(uart.try_read_byte())
+    line("try_read_byte=", got)
+
+    // A second arm while one is outstanding, and the console read while
+    // it is.
+    let _pending = arm_read(uart)
+    core.rt.future_reset(second_f)
+    line("read second arm=", uart.read_arm(second_f))
+    line("read second arm resolves=", core.rt.future_await(second_f))
+    line("try while armed=", or_none(uart.try_read_byte()))
+    line("read disarm when armed=", flag(uart.read_disarm()))
+
+    // A byte that arrives with nothing armed waits in the receive
+    // register, and the next arm completes with it at once.
+    hal.uart.write("send one more\n")
+    timer.delay_ms(2500)
+    let early = arm_read(uart)
+    line("read at arm=", core.rt.future_await(early))
+    line("read irqs after=", uart.read_irqs())
+
+    block_part()
+    hal.uart.write("probe done\n")
+
+// hal.block on the machine's block device, a file on the host.  Each arm
+// completes before it returns.  Block 3 is erased, then written with
+// 0x5A in its first byte and 0xA5 in its last, the rest still erased,
+// and read back; run.sh checks the file.
+fn block_part() [hw, async]
+    line("block size=", hal.block.size())
+    line("block count=", hal.block.count())
+    core.rt.future_reset(second_f)
+    line("block erase=", hal.block.erase_arm(3, second_f))
+    line("block erase resolves=", core.rt.future_await(second_f))
+    line("block byte after erase=", hal.block.buf_get(1))
+    hal.block.buf_set(0, 0x5A)
+    hal.block.buf_set(511, 0xA5)
+    core.rt.future_reset(second_f)
+    line("block write=", hal.block.write_arm(3, second_f))
+    hal.block.buf_set(0, 0)
+    hal.block.buf_set(511, 0)
+    core.rt.future_reset(second_f)
+    line("block read=", hal.block.read_arm(3, second_f))
+    line("block first byte=", hal.block.buf_get(0))
+    line("block last byte=", hal.block.buf_get(511))
+    line("block middle byte=", hal.block.buf_get(1))
+    core.rt.future_reset(second_f)
+    line("block read past the end=", hal.block.read_arm(64, second_f))
+    line("block read past the end resolves=", core.rt.future_await(second_f))
+    core.rt.future_reset(second_f)
+    line("block write before the start=", hal.block.write_arm(-1, second_f))
+    core.rt.future_reset(second_f)
+    line("block erase past the end=", hal.block.erase_arm(64, second_f))
+    line("block irqs=", hal.block.irq_count())
+    line("block disarm=", flag(hal.block.disarm()))
+
+fn main() [hw, async]
+    bsp.board.init()
+    // The watchdog's timeout before any start, 0, and why the chip last
+    // reset; tests/watchdog.sh checks the watchdog itself.
+    line("watchdog timeout=", hal.watchdog.timeout_ms())
+    line("reset reason=", hal.watchdog.reset_reason())
+    sync_part()
+    core.rt.spawn(async_part)
+    core.rt.run()

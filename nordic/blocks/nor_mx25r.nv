@@ -1,0 +1,252 @@
+// nor_mx25r — the rules of a serial NOR flash of Macronix's MX25R series,
+// written once over a bus that moves the bytes, so a controller's driver
+// and a host's simulated part run the same lines.
+//
+// The part is the MX25R6435F, the 64 Mbit flash the nRF52840-DK carries
+// beside the chip.  Its datasheet (MX25R6435F, rev. 1.6) gives the
+// geometry: 8 MB in 256-byte pages, erased in 4 KB sectors (opcode 0x20,
+// SE), read with READ (0x03), FAST_READ (0x0B) or QREAD (0x6B) and
+// programmed a page at a time with PP (0x02) or 4PP (0x32), after WREN
+// (0x06); RDSR (0x05) answers the status register, whose bit 0, WIP, is
+// 1 while a program or an erase runs and whose bit 6, QE, turns the
+// quad-wide commands on; RDID (0x9F) answers the manufacturer, the memory
+// type and the density, C2 28 17 for this part.  A program that crosses
+// a page boundary wraps inside the page, so the rules below split every
+// write at the boundary.
+//
+// The two rules of a flash, which every flash driver of the catalogue
+// keeps (docs/embedded/bsp.md, A block device on the chip's flash):
+//
+//   - a write only clears bits.  `nor_write` refuses, with the code of
+//     FLASH_SETS_BITS and before it programs any byte, bytes that would
+//     turn a bit the part holds at 0 back into 1; only an erase sets
+//     bits;
+//   - an erase is whole-sector.  `nor_erase` takes the first address of a
+//     4 KB sector and clears all of it.
+//
+// The reserved region.  A board's `[flash]` table names the bytes of the
+// part a block device may touch (docs/manifest.md, The [flash] table), as
+// a start and a length counted from the part's first byte; the region is
+// whole sectors inside the part.  Every function below refuses an address
+// outside it with the code of FLASH_OUTSIDE_REGION, and a region that is
+// not whole sectors or reaches past the part holds nothing: every
+// address is outside it and the device reports no blocks.
+//
+// The codes are the catalogue's, FLASH_OK 0, FLASH_OUTSIDE_REGION 1,
+// FLASH_MISALIGNED 2, FLASH_SETS_BITS 3 and FLASH_FAILED 5, under names
+// of this file's own so a board that names this file and nrf_nvmc.nv
+// declares each name once.
+//
+// The write unit is a word.  A controller with EasyDMA moves whole words
+// between the part and RAM, so a read and a write take an address and a
+// length that are multiples of 4, and one that is not is refused with
+// the code of FLASH_MISALIGNED before the bus is touched.
+//
+// The bus.  `NorBus` is what the rules need of a controller: the part's
+// identity, a read of up to one stage of bytes into the bus's staging
+// buffer, a program of up to one page from it, the erase of a sector, and
+// the staging buffer's bytes one at a time.  Each method finishes before
+// it returns and answers false when the part did not do what was asked.
+// The nRF52840's QSPI is one bus (nrf_qspi_nor.nv); the host suite's
+// simulated part is another (the nRF52840-DK package's tests).
+
+// The part's identity word: manufacturer C2, memory type 28, density 17.
+pub const NOR_ID = 0xC22817
+// The bytes of the part, of one sector, of one page, and the unit a read
+// and a write move.
+pub const NOR_BYTES = 0x800000
+pub const NOR_SECTOR = 4096
+pub const NOR_PAGE = 256
+pub const NOR_WORD = 4
+// The bytes the staging buffer holds: one page.
+pub const NOR_STAGE = 256
+// The bytes of a block, and the most a read answers at once.
+pub const NOR_BLOCK = 512
+
+// The most pieces a transfer of one block (512 bytes) is cut into: two
+// stages, or three pages when it starts inside one.
+let CHUNKS = 3
+
+// What the operations answer, by the catalogue's values.
+pub const NOR_OK = 0
+pub const NOR_OUTSIDE = 1
+pub const NOR_MISALIGNED = 2
+pub const NOR_SETS_BITS = 3
+pub const NOR_FAILED = 5
+
+// What the rules need of a controller.
+pub trait NorBus[e]
+    // The three identity bytes RDID answers, the manufacturer's highest.
+    fn rdid(self) -> Int [e]
+    // Reads `n` bytes from the part's address `addr` into the staging
+    // buffer; false when the part did not answer.
+    fn load(self, addr: Int, n: Int) -> Bool [e]
+    // Programs the staging buffer's first `n` bytes at `addr`, which
+    // is inside one page, and waits until the part has finished; false
+    // when it did not.
+    fn store(self, addr: Int, n: Int) -> Bool [e]
+    // Erases the sector that starts at `addr` and waits until the part
+    // has finished; false when it did not.
+    fn erase_sector(self, addr: Int) -> Bool [e]
+    // Byte `i` of the staging buffer.
+    fn stage_get(self, i: Int) -> Int [e]
+    // Sets byte `i` of the staging buffer.
+    fn stage_set(self, i: Int, v: Int) [e]
+
+// Whether the bus's part answers with this series' identity.
+pub fn nor_check_id<B: NorBus[e]>(bus: B) -> Bool [e]
+    bus.rdid() == NOR_ID
+
+// Whether the region from `base`, `size` bytes long, is whole sectors
+// inside the part.
+@no_alloc
+pub fn nor_region_ok(base: Int, size: Int) -> Bool
+    base >= 0 and size > 0 and base % NOR_SECTOR == 0 and size % NOR_SECTOR == 0
+        and base + size <= NOR_BYTES
+
+// The number of blocks of the region: one for each of its sectors, or 0
+// for a region that is not whole sectors inside the part.
+@no_alloc
+pub fn nor_block_count(base: Int, size: Int) -> Int
+    if nor_region_ok(base, size)
+        return size / NOR_SECTOR
+    0
+
+// Whether the `n` bytes from `addr` are inside the region, and the region
+// is one the part holds.
+@no_alloc
+pub fn nor_holds(base: Int, size: Int, addr: Int, n: Int) -> Bool
+    nor_region_ok(base, size) and n >= 0 and addr >= base and addr + n <= base + size
+
+// The address of block `block`'s sector, or -1 for a block the region
+// does not have.  A block is the first 512 bytes of its sector, so
+// erasing one block's sector never touches another block.
+@no_alloc
+pub fn nor_block_addr(base: Int, size: Int, block: Int) -> Int
+    if block < 0 or block >= nor_block_count(base, size)
+        return -1
+    base + block * NOR_SECTOR
+
+// Erases the sector that starts at `addr`, so every byte of it reads
+// 0xFF.  NOR_OUTSIDE for a sector outside the region, NOR_MISALIGNED for
+// an address that is not a sector's first, NOR_FAILED when the part did
+// not erase.
+pub fn nor_erase<B: NorBus[e]>(bus: B, base: Int, size: Int, addr: Int) -> Int [e]
+    if not nor_holds(base, size, addr, 1)
+        return NOR_OUTSIDE
+    if addr % NOR_SECTOR != 0
+        return NOR_MISALIGNED
+    if bus.erase_sector(addr)
+        return NOR_OK
+    NOR_FAILED
+
+// Replaces `dst`'s bytes with the `n` bytes at `addr`, at most 512.
+// NOR_OUTSIDE when a byte would come from outside the region or `n` is
+// more than a block, NOR_MISALIGNED when `addr` or `n` is not a whole
+// number of words, NOR_FAILED when the part did not answer; `dst` is
+// empty after any refusal.
+pub fn nor_read<B: NorBus[e]>(bus: B, base: Int, size: Int, addr: Int, n: Int,
+                           var dst: Vec[u8; 512]) -> Int [e]
+    dst.clear()
+    if n > NOR_BLOCK or not nor_holds(base, size, addr, n)
+        return NOR_OUTSIDE
+    if addr % NOR_WORD != 0 or n % NOR_WORD != 0
+        return NOR_MISALIGNED
+    var done = 0
+    for _c in 0..CHUNKS
+        if done >= n
+            break
+        let len = if n - done > NOR_STAGE then NOR_STAGE else n - done
+        if not bus.load(addr + done, len)
+            dst.clear()
+            return NOR_FAILED
+        for i in 0..len
+            let _ = dst.push(bus.stage_get(i) as u8)
+        done = done + len
+    NOR_OK
+
+// Programs `src`'s bytes from `addr`, a page at a time.  NOR_OUTSIDE when
+// a byte would land outside the region, NOR_MISALIGNED when `addr` or the
+// length is not a whole number of words, NOR_SETS_BITS when a byte would
+// set a bit the part holds at 0 (nothing is programmed then), NOR_FAILED
+// when the part did not program or the bytes do not read back.
+pub fn nor_write<B: NorBus[e]>(bus: B, base: Int, size: Int, addr: Int,
+                            var src: Vec[u8; 512]) -> Int [e]
+    let n = src.len()
+    if not nor_holds(base, size, addr, n)
+        return NOR_OUTSIDE
+    if addr % NOR_WORD != 0 or n % NOR_WORD != 0
+        return NOR_MISALIGNED
+    // The bits first: no byte is programmed unless none sets a bit.
+    let checked = nor_scan(bus, addr, var src, false)
+    if checked != NOR_OK
+        return checked
+    // Then each page's part of the bytes, none across a page boundary.
+    var done = 0
+    for _c in 0..CHUNKS
+        if done >= n
+            break
+        let room = NOR_PAGE - (addr + done) % NOR_PAGE
+        let len = if n - done > room then room else n - done
+        for i in 0..len
+            bus.stage_set(i, src[done + i] as Int)
+        if not bus.store(addr + done, len)
+            return NOR_FAILED
+        done = done + len
+    // Last, the bytes read back as written.
+    nor_scan(bus, addr, var src, true)
+
+// Compares the part's bytes from `addr` with `src`, a stage at a time.
+// With `exact` false, NOR_SETS_BITS at the first byte that `src` would
+// turn a 0 back into a 1; with `exact` true, NOR_FAILED at the first
+// byte that is not `src`'s; NOR_FAILED when the part did not answer.
+fn nor_scan<B: NorBus[e]>(bus: B, addr: Int, var src: Vec[u8; 512], exact: Bool) -> Int [e]
+    let n = src.len()
+    var done = 0
+    for _c in 0..CHUNKS
+        if done >= n
+            break
+        let len = if n - done > NOR_STAGE then NOR_STAGE else n - done
+        if not bus.load(addr + done, len)
+            return NOR_FAILED
+        for i in 0..len
+            let held = bus.stage_get(i)
+            let want = src[done + i] as Int
+            if exact
+                if held != want
+                    return NOR_FAILED
+            else if (want & (held ^ 0xFF)) != 0
+                return NOR_SETS_BITS
+        done = done + len
+    NOR_OK
+
+// Replaces `dst`'s bytes with block `block`'s 512; false, with `dst`
+// empty, for a block the region does not have.
+pub fn nor_read_block<B: NorBus[e]>(bus: B, base: Int, size: Int, block: Int,
+                                 var dst: Vec[u8; 512]) -> Bool [e]
+    dst.clear()
+    let addr = nor_block_addr(base, size, block)
+    if addr < 0
+        return false
+    nor_read(bus, base, size, addr, NOR_BLOCK, var dst) == NOR_OK
+
+// Erases block `block`'s sector and programs `src`'s bytes into it, a
+// whole number of words; false for a block the region does not have, for
+// a source that is not whole words, and for a block that does not read
+// back as written.
+pub fn nor_write_block<B: NorBus[e]>(bus: B, base: Int, size: Int, block: Int,
+                                  var src: Vec[u8; 512]) -> Bool [e]
+    let addr = nor_block_addr(base, size, block)
+    if addr < 0
+        return false
+    if nor_erase(bus, base, size, addr) != NOR_OK
+        return false
+    nor_write(bus, base, size, addr, var src) == NOR_OK
+
+// Erases block `block`'s sector, so every byte of the block reads 0xFF;
+// false for a block the region does not have.
+pub fn nor_erase_block<B: NorBus[e]>(bus: B, base: Int, size: Int, block: Int) -> Bool [e]
+    let addr = nor_block_addr(base, size, block)
+    if addr < 0
+        return false
+    nor_erase(bus, base, size, addr) == NOR_OK

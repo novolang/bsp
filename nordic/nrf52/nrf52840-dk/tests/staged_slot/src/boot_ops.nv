@@ -1,0 +1,67 @@
+// boot_ops — hal.boot on the staged slot and the backup of the nRF52840-DK's staged
+// layout (../novo.toml), through the MX25R6435F's driver and the window the chip maps
+// the part at: the erase unit, an erase, a word, a copy from the chip's flash into the
+// part and a read of it back through the window, the two rules of a flash, and the
+// addresses hal.boot refuses.  One line per result for tests/staged.sh to check.
+//
+//   novo build --target=nrf52840-dk --role=application src/boot_ops.nv      (from this folder)
+
+fn say_kv(name: Str, v: Int) [hw]
+    hal.uart.write(name)
+    hal.uart.write("=")
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+
+// The words from `a`, summed: a stand-in for comparing two ranges byte by byte.
+fn sum(a: Int, n: Int) -> Int [hw]
+    var s = 0
+    for i in 0..n
+        s = (s + hw.mem_read8(a + i) * (i % 251 + 1)) & 0xFFFFFFF
+    s
+
+fn main() [hw, mutate]
+    bsp.board.init()
+    let sb = bsp.board.flash_slot_b_start()
+    let kb = bsp.board.flash_external_window() + bsp.board.flash_backup_start()
+    let sa = bsp.board.flash_slot_a_start()
+    say_kv("unit", hal.boot.unit_bytes(sb))
+    say_kv("unit of the backup", hal.boot.unit_bytes(kb))
+    say_kv("unit of slot a", hal.boot.unit_bytes(sa))
+    let t0 = hal.timer.ticks_us()
+    say_kv("erase staged", hal.boot.erase(sb))
+    let t1 = hal.timer.ticks_us()
+    say_kv("erase us", t1 - t0)
+    say_kv("erased read", hw.mem_read32(sb))
+    say_kv("erased read end", hw.mem_read32(sb + 4092))
+    say_kv("word", hal.boot.write_word(sb, 0x12345678))
+    say_kv("word read", hw.mem_read32(sb))
+    say_kv("word again", hal.boot.write_word(sb, 0x12345678))
+    say_kv("bits set", hal.boot.write_word(sb, 0xFFFFFFFF))
+    say_kv("bits set read", hw.mem_read32(sb))
+    say_kv("erase staged again", hal.boot.erase(sb))
+    let t2 = hal.timer.ticks_us()
+    say_kv("copy", hal.boot.copy(sb, sa, 4096))
+    let t3 = hal.timer.ticks_us()
+    say_kv("copy us", t3 - t2)
+    let t4 = hal.timer.ticks_us()
+    say_kv("sum a", sum(sa, 4096))
+    let t5 = hal.timer.ticks_us()
+    say_kv("sum staged", sum(sb, 4096))
+    let t6 = hal.timer.ticks_us()
+    say_kv("sum a us", t5 - t4)
+    say_kv("sum staged us", t6 - t5)
+    say_kv("erase backup", hal.boot.erase(kb))
+    say_kv("copy into the backup", hal.boot.copy(kb, sb, 4096))
+    say_kv("sum backup", sum(kb, 4096))
+    say_kv("unaligned erase", hal.boot.erase(sb + 4))
+    say_kv("erase past the staged slot", hal.boot.erase(sb + bsp.board.flash_slot_b_bytes()))
+    say_kv("erase the window", hal.boot.erase(bsp.board.flash_external_window() + 0x300000))
+    say_kv("erase the bootloader", hal.boot.erase(0))
+    say_kv("copy across the end", hal.boot.copy(sb + bsp.board.flash_slot_b_bytes() - 4, sa, 8))
+    // The probe leaves the part as it found it: the first unit of the staged slot and of the backup, which the copies above filled with
+    // the probe's own header, erased, so the bootloader of the next row reads both as empty.
+    say_kv("clear staged", hal.boot.erase(sb))
+    say_kv("clear backup", hal.boot.erase(kb))
+    say_kv("probe done", 1)
+    loop
+        pass

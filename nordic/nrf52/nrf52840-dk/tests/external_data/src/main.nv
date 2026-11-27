@@ -1,0 +1,328 @@
+// qspi_probe — the MX25R6435F on the nRF52840-DK's QSPI as the data region of the
+// project's [flash] table, exercised through `hal.block` and through the driver
+// itself, with one line per result for tests/qspi.sh to check.
+//
+// The region is the table's 256 KB, 64 sectors, 4 MB into the part.  The probe
+// erases and writes its last three blocks, 61 to 63, and block 61 carries a counter
+// across resets: the probe reads it, prints it, and writes it back one higher.  The
+// blocks the probe uses are the top of the region, which a novofs volume reaches
+// only when it has used the rest.  Last, the driver is asked about regions the part
+// does not have, and about a part that is not there: a second instance on pins
+// nothing is wired to reads an identity that is not the MX25R6435F's.
+
+use core.rt
+use nrf_gpio
+use nrf_qspi_nor
+
+// The magic word that marks block 61 as written by this probe.
+const MAGIC = 0x51535049
+
+// The QSPI and port 0, for the instances built here; the board's own declarations
+// are visible to its src/bsp.nv only.
+peripheral QSPI_PROBE at 0x40029000
+    register TASKS_ACTIVATE at 0x000 : u32
+    register TASKS_READSTART at 0x004 : u32
+    register TASKS_WRITESTART at 0x008 : u32
+    register TASKS_ERASESTART at 0x00C : u32
+    register EVENTS_READY at 0x100 : u32
+    register INTENCLR at 0x308 : u32
+    register ENABLE at 0x500 : u32
+    register READ_SRC at 0x504 : u32
+    register READ_DST at 0x508 : u32
+    register READ_CNT at 0x50C : u32
+    register WRITE_DST at 0x510 : u32
+    register WRITE_SRC at 0x514 : u32
+    register WRITE_CNT at 0x518 : u32
+    register ERASE_PTR at 0x51C : u32
+    register ERASE_LEN at 0x520 : u32
+    register PSEL_SCK at 0x524 : u32
+    register PSEL_CSN at 0x528 : u32
+    register PSEL_IO0 at 0x530 : u32
+    register PSEL_IO1 at 0x534 : u32
+    register PSEL_IO2 at 0x538 : u32
+    register PSEL_IO3 at 0x53C : u32
+    register IFCONFIG0 at 0x544 : u32
+    register IFCONFIG1 at 0x600 : u32
+    register CINSTRCONF at 0x634 : u32
+    register CINSTRDAT0 at 0x638 : u32
+    register IFTIMING at 0x640 : u32
+
+peripheral P0_PROBE at 0x50000000
+    register OUT at 0x504 : u32
+    register OUTSET at 0x508 : u32
+    register OUTCLR at 0x50C : u32
+    register IN at 0x510 : u32
+    register DIRSET at 0x518 : u32
+    register DIRCLR at 0x51C : u32
+    register PIN_CNF[32] at 0x700 stride 4 : u32
+        field dir : 1 @ 0
+        field input : 1 @ 1
+        field pull : 2 @ 2
+
+// The core's cycle counter (Arm v7-M DWT), switched on through DEMCR.
+const DEMCR = 0xE000EDFC
+const DWT_CTRL = 0xE0001000
+const DWT_CYCCNT = 0xE0001004
+
+// The region of the table.
+const BASE = 0x400000
+const SIZE = 0x40000
+const SECTOR = 4096
+
+// A short wait after each line keeps the RTT buffer, which the host empties every
+// 100 ms or so, from filling and dropping text.
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+    hal.timer.delay_ms(8)
+
+fn cycles() -> Int [hw]
+    hw.mem_write32(DEMCR, hw.mem_read32(DEMCR) | 0x1000000)
+    hw.mem_write32(DWT_CTRL, hw.mem_read32(DWT_CTRL) | 1)
+    hw.mem_read32(DWT_CYCCNT)
+
+fn word_at(off: Int) -> Int [hw]
+    hal.block.buf_get(off) + (hal.block.buf_get(off + 1) << 8)
+        + (hal.block.buf_get(off + 2) << 16) + (hal.block.buf_get(off + 3) << 24)
+
+fn set_word(off: Int, v: Int) [hw]
+    for i in 0..4
+        hal.block.buf_set(off + i, int.shr_logical(v, 8 * i) & 0xFF)
+
+// Arms one operation and answers what its Future resolved with.
+fn read_block(f: Future, b: Int) -> Int [hw, async]
+    let rc = hal.block.read_arm(b, f)
+    let v = core.rt.future_await(f)
+    if rc != v
+        return -100
+    v
+
+fn write_block(f: Future, b: Int) -> Int [hw, async]
+    let rc = hal.block.write_arm(b, f)
+    let v = core.rt.future_await(f)
+    if rc != v
+        return -100
+    v
+
+fn erase_block(f: Future, b: Int) -> Int [hw, async]
+    let rc = hal.block.erase_arm(b, f)
+    let v = core.rt.future_await(f)
+    if rc != v
+        return -100
+    v
+
+// A buffer of `n` bytes, byte i being `seed + i` cut to a byte.
+fn pattern(n: Int, seed: Int) -> Vec[u8; 512]
+    var v: Vec[u8; 512] = Vec.new()
+    for i in 0..n
+        let _ = v.push(((seed + i) & 0xFF) as u8)
+    v
+
+// How many of the `n` bytes of `got` from `from` are the pattern from `seed`.
+fn matches(got: Vec[u8; 512], from: Int, n: Int, seed: Int) -> Int
+    var m = 0
+    for i in 0..n
+        if (got[from + i] as Int) == ((seed + i) & 0xFF)
+            m = m + 1
+    m
+
+// How many of the `n` bytes of `got` from `from` read 0xFF.
+fn blanks(got: Vec[u8; 512], from: Int, n: Int) -> Int
+    var m = 0
+    for i in 0..n
+        if (got[from + i] as Int) == 0xFF
+            m = m + 1
+    m
+
+fn instance(base: Int, size: Int, sck: Int, csn: Int, io0: Int, io1: Int, io2: Int, io3: Int) -> NrfQspiNor
+    NrfQspiNor { qspi: NrfQspiRegs.of(QSPI_PROBE),
+                 gpio: NrfGpio { port: NrfGpioPort.of(P0_PROBE), pins1: 0xFFFF },
+                 base: base, size: size, sck: sck, csn: csn, io0: io0, io1: io1, io2: io2, io3: io3 }
+
+fn main() [hw, async, mutate]
+    bsp.board.init()
+    hal.uart.write("qspi probe\n")
+    line("region start=", hal.block.region_start())
+    line("region bytes=", hal.block.region_bytes())
+    line("erase size=", hal.block.erase_size())
+    line("write size=", hal.block.write_size())
+    let n = hal.block.count()
+    line("count=", n)
+    line("size=", hal.block.size())
+    let f = core.rt.future_new()
+    line("read -1=", read_block(f, -1))
+    line("read count=", read_block(f, n))
+    line("write count=", write_block(f, n))
+    line("erase count=", erase_block(f, n))
+
+    // The counter in block 61.
+    line("read 61=", read_block(f, 61))
+    var counter = 0
+    if word_at(0) == MAGIC
+        counter = word_at(4)
+        line("counter found=", counter)
+    else
+        hal.uart.write("counter found=none\n")
+    set_word(0, MAGIC)
+    set_word(4, counter + 1)
+    line("write 61=", write_block(f, 61))
+
+    // Block 62: erase, check every byte reads 0xFF, write a pattern, read it back
+    // through a cleared buffer; the times in cycles of the 64 MHz core.
+    let t0 = cycles()
+    line("erase 62=", erase_block(f, 62))
+    let t1 = cycles()
+    line("erase cycles=", (t1 - t0) & 0xFFFFFFFF)
+    line("read 62 after erase=", read_block(f, 62))
+    var erased = 0
+    for i in 0..hal.block.size()
+        if hal.block.buf_get(i) == 0xFF
+            erased = erased + 1
+    line("bytes reading 0xFF=", erased)
+    for i in 0..hal.block.size()
+        hal.block.buf_set(i, (i * 7 + 3) & 0xFF)
+    let t2 = cycles()
+    line("write 62=", write_block(f, 62))
+    let t3 = cycles()
+    line("write cycles=", (t3 - t2) & 0xFFFFFFFF)
+    for i in 0..hal.block.size()
+        hal.block.buf_set(i, 0)
+    let t4 = cycles()
+    line("read 62=", read_block(f, 62))
+    let t5 = cycles()
+    line("read cycles=", (t5 - t4) & 0xFFFFFFFF)
+    var matched = 0
+    for i in 0..hal.block.size()
+        if hal.block.buf_get(i) == ((i * 7 + 3) & 0xFF)
+            matched = matched + 1
+    line("bytes read back=", matched)
+    line("irqs=", hal.block.irq_count())
+    line("disarm=", if hal.block.disarm() then 1 else 0)
+
+    // The region surface, by offset from the region's first byte: block 63's sector.
+    let off63 = 63 * SECTOR
+    line("erase_at 63=", hal.block.erase_at(off63))
+    line("erase_at misaligned=", hal.block.erase_at(off63 + 4))
+    line("erase_at outside=", hal.block.erase_at(SIZE))
+    line("read_at past a block=", hal.block.read_at(off63, 513))
+    line("read_at 63=", hal.block.read_at(off63, 16))
+    line("read_at 63 erased=", hal.block.buf_get(0) + hal.block.buf_get(15))
+    hal.block.buf_set(0, 0x5A)
+    hal.block.buf_set(1, 0xA5)
+    hal.block.buf_set(2, 0x3C)
+    hal.block.buf_set(3, 0xC3)
+    line("write_at 63=", hal.block.write_at(off63, 4))
+    line("read_at 63 written=", hal.block.read_at(off63, 4))
+    line("written bytes=", hal.block.buf_get(0) + hal.block.buf_get(1) + hal.block.buf_get(2) + hal.block.buf_get(3))
+
+    // The driver itself, on the table's region: its own methods on block 62's sector
+    // and across the boundary of blocks 62 and 63.
+    let d = instance(BASE, SIZE, bsp.board.qspi_sck(), bsp.board.qspi_csn(), bsp.board.qspi_io0(),
+                     bsp.board.qspi_io1(), bsp.board.qspi_io2(), bsp.board.qspi_io3())
+    let p62 = BASE + 62 * SECTOR
+    let p63 = BASE + 63 * SECTOR
+    line("id=", d.id())
+    line("driver erase size=", d.erase_size())
+    line("driver write size=", d.write_size())
+    line("erase sector 62=", d.erase(p62))
+    var buf = pattern(8, 0x11)
+    line("write sector 62=", d.write(p62, var buf))
+    buf.clear()
+    for i in 0..8
+        let _ = buf.push((((0x11 + i) & 0x5A)) as u8)
+    line("write sector 62 again=", d.write(p62, var buf))
+    buf.clear()
+    for i in 0..8
+        let _ = buf.push(0xFF as u8)
+    line("sets bits=", d.write(p62, var buf))
+    line("misaligned erase=", d.erase(p62 + 4))
+    line("misaligned write=", d.write(p62 + 1, var buf))
+    let _ = buf.push(0xFF as u8)
+    line("misaligned length=", d.write(p62, var buf))
+    line("outside erase=", d.erase(BASE - SECTOR))
+    line("outside write=", d.write(BASE + SIZE - 4, var buf))
+    line("short write=", if d.write_block(62, var buf) then 1 else 0)
+
+    // The same part and pins on another region, which is how a bootloader rebuilds
+    // the driver on a staged slot (hal.boot): here the one sector 62.
+    let other = d.at_region(p62, SECTOR)
+    line("at_region erase size=", other.erase_size())
+    line("at_region count=", other.block_count())
+    line("at_region erase=", other.erase(p62))
+    line("at_region outside=", other.erase(p63))
+
+    // A write of 16 bytes across the boundary of sectors 62 and 63, and so across
+    // a page boundary and the one of two blocks: both sectors are erased first.
+    line("erase sector 62 again=", d.erase(p62))
+    line("erase sector 63=", d.erase(p63))
+    var across = pattern(16, 0x40)
+    line("write across=", d.write(p63 - 8, var across))
+    var got: Vec[u8; 512] = Vec.new()
+    line("read across=", d.read(p63 - 8, 16, var got))
+    line("across bytes=", matches(got, 0, 16, 0x40))
+    line("erase sector 63 after=", d.erase(p63))
+    line("read tail of 62=", d.read(p63 - 8, 8, var got))
+    line("tail bytes kept=", matches(got, 0, 8, 0x40))
+    line("read head of 63=", d.read(p63, 8, var got))
+    line("head bytes erased=", blanks(got, 0, 8))
+
+    // A write from inside a page to the page's end and over it.
+    line("erase sector 62 for pages=", d.erase(p62))
+    var edge = pattern(16, 0x80)
+    line("write over a page=", d.write(p62 + 248, var edge))
+    line("read over a page=", d.read(p62 + 248, 16, var got))
+    line("page bytes=", matches(got, 0, 16, 0x80))
+
+    // A write of a whole block's 512 bytes, two pages, and the time of the write and of a read.
+    var whole = pattern(512, 3)
+    line("erase sector 62 for a block=", d.erase(p62))
+    let t6 = cycles()
+    line("write 512=", d.write(p62, var whole))
+    let t7 = cycles()
+    line("write 512 cycles=", (t7 - t6) & 0xFFFFFFFF)
+    let t8 = cycles()
+    line("read 512=", d.read(p62, 512, var got))
+    let t9 = cycles()
+    line("read 512 cycles=", (t9 - t8) & 0xFFFFFFFF)
+    line("block bytes=", matches(got, 0, 512, 3))
+
+    // What the driver refuses to read.
+    line("read misaligned=", d.read(p62 + 1, 8, var got))
+    line("read length=", d.read(p62, 6, var got))
+    line("read too long=", d.read(p62, 516, var got))
+    line("read outside=", d.read(BASE - SECTOR, 8, var got))
+
+    // Regions the driver refuses, read through the driver.
+    let misaligned = instance(BASE + 0x100, 0x1000, 19, 17, 20, 21, 22, 23)
+    line("misaligned count=", misaligned.block_count())
+    line("misaligned size=", misaligned.block_size())
+    line("misaligned region erase=", misaligned.erase(BASE + 0x100))
+    let beyond = instance(0x7FF000, 0x2000, 19, 17, 20, 21, 22, 23)
+    line("beyond count=", beyond.block_count())
+
+    // A part that is not there: the QSPI is disabled and started again on pins
+    // nothing is wired to, and the identity it reads is not the MX25R6435F's.  The
+    // driver leaves the peripheral disabled, every operation fails, and the board's
+    // own instance starts it again.
+    d.qspi.enable_write(0)
+    let absent = instance(BASE, SIZE, 3, 4, 28, 29, 30, 31)
+    let seen = absent.id()
+    line("absent id differs=", if seen != 12724247 then 1 else 0)
+    line("absent enabled=", d.qspi.enable_read())
+    var none = pattern(8, 0)
+    line("absent erase=", absent.erase(p62))
+    line("absent write=", absent.write(p62, var none))
+    line("absent read=", absent.read(p62, 8, var got))
+    d.qspi.enable_write(0)
+    line("id again=", d.id())
+    line("enabled again=", d.qspi.enable_read())
+    line("read after=", d.read(p62, 512, var got))
+    line("block after=", matches(got, 0, 512, 3))
+
+    // Leave the sectors the probe used erased.
+    line("erase sector 62 last=", d.erase(p62))
+    line("erase sector 63 last=", d.erase(p63))
+    hal.uart.write("probe done\n")
+    loop
+        pass

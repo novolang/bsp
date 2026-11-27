@@ -1,0 +1,89 @@
+// nrf54_chip — the facts of the nRF54L15 that the nRF54 family runtime and
+// blocks read, and that differ between the chips of the family: the base
+// addresses of the peripherals that are not at one address on every chip, and
+// the steps of the start-up and of the random number generator that one chip
+// has and another lacks.  The module is the chip package's: the family
+// runtime (`../../../runtime/startup.nv`) and the blocks (`ccm_nrf54`, `rng_nrf54`,
+// `ecdh_nrf54`) name it `nrf54_chip` and the chip package's manifest lists this
+// directory first among its `blocks`, so each chip package supplies its own.
+// Each address is the base the chip's SVD declaration gives the peripheral
+// (the secure alias); tests/build/test_nrf54_chip_facts.sh holds them against
+// `../src/chip.nv`.
+
+// CCM00 and ECB00, the AES-CCM and the AES block of the radio's memory domain.
+pub const CCM00: Int = 0x50046000
+pub const ECB00: Int = 0x50047000
+
+// CRACEN and CRACENCORE: the module's enable word, and the random number
+// generator, the public key engine and its data RAM.
+pub const CRACEN: Int = 0x50048000
+pub const CRACENCORE: Int = 0x51800000
+
+// The key management unit, the glitch detector and the tamper controller, which
+// SystemInit reads and writes, with the registers it uses: KMU.STATUS,
+// GLITCHDET.CONFIG, and the CTRL registers of the debug-access signals of the
+// TAMPC (the application domain's DBGEN, NIDEN, SPIDEN and SPNIDEN, and access
+// port 0's DBGEN).
+pub const KMU: Int = 0x50045000
+pub const GLITCHDET: Int = 0x5004B000
+pub const TAMPC: Int = 0x500DC000
+pub const KMU_STATUS: Int = 0x50045400
+pub const GLITCHDET_CONFIG: Int = 0x5004B5A0
+pub const TAMPC_DOMAIN_DBGEN: Int = 0x500DC500
+pub const TAMPC_DOMAIN_NIDEN: Int = 0x500DC508
+pub const TAMPC_DOMAIN_SPIDEN: Int = 0x500DC510
+pub const TAMPC_DOMAIN_SPNIDEN: Int = 0x500DC518
+pub const TAMPC_AP_DBGEN: Int = 0x500DC700
+
+// Whether SystemInit starts the key management unit's boot preparation at its
+// first step and waits for it at its last (Nordic's SystemInit does for the
+// nRF54LM20A and not for the nRF54L15).
+pub const KMU_WAIT = false
+
+// Whether SystemInit makes the steps Nordic's SystemInit adds for the nRF54L15
+// (the engineering-sample word and the workarounds of errata 31, 32 and 40).
+pub const L15_SYSINIT = true
+
+// The value of the random number generator's sample divider register (SAMPLINGPERIOD
+// on the nRF54LM20A, CLKDIV on the nRF54L15, at the same offset), and whether the
+// generator has the switch-off timer register at 0x40, which is written 0.
+pub const RNG_SAMPLE_DIV = 241
+pub const RNG_OFF_TIMER = true
+
+// The same facts as functions, for the family runtime: a name from the module
+// resolves in `startup.nv` as a call and not as a constant.
+@no_alloc
+pub fn kmu_wait() -> Bool
+    KMU_WAIT
+
+@no_alloc
+pub fn l15_sysinit() -> Bool
+    L15_SYSINIT
+
+@no_alloc
+pub fn kmu_status() -> Int
+    KMU_STATUS
+
+@no_alloc
+pub fn glitchdet_config() -> Int
+    GLITCHDET_CONFIG
+
+@no_alloc
+pub fn tampc_domain_dbgen() -> Int
+    TAMPC_DOMAIN_DBGEN
+
+@no_alloc
+pub fn tampc_domain_niden() -> Int
+    TAMPC_DOMAIN_NIDEN
+
+@no_alloc
+pub fn tampc_domain_spiden() -> Int
+    TAMPC_DOMAIN_SPIDEN
+
+@no_alloc
+pub fn tampc_domain_spniden() -> Int
+    TAMPC_DOMAIN_SPNIDEN
+
+@no_alloc
+pub fn tampc_ap_dbgen() -> Int
+    TAMPC_AP_DBGEN

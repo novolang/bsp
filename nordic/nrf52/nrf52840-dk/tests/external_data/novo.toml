@@ -1,0 +1,18 @@
+[package]
+name        = "qspi-probe"
+version     = "0.1.0"
+description = "The nRF52840-DK's QSPI flash as a data region: the probe that tests/qspi.sh builds for the board, in a project of its own so that its [flash] table puts the data region on the MX25R6435F."
+main        = "src/main.nv"
+
+# The partition table of the probe: the DK's own (../../novo.toml) with the data region on the MX25R6435F beside the chip in place of the
+# top 32 KB of the chip's flash, which the two slots take: 119 pages each (476 KB) in place of 115, 16 KB more than the board's table gives
+# the application.  The data region is 256 KB, 64 sectors, 4 MB into the part, so the first 4 MB stay free for a staged slot.
+[flash]
+bootloader  = [0x00000, 0x10000]
+status      = [0x10000, 0x1000]
+slot_a      = [0x11000, 0x77000]
+slot_b      = [0x88000, 0x77000]
+swap        = [0xFF000, 0x1000]
+data        = { device = "mx25r6435f", start = 0x400000, bytes = 0x40000 }
+erase_units = [[0x1000, 256]]
+signing     = "optional"

@@ -1,0 +1,19 @@
+[package]
+name        = "bsp-arm"
+version     = "0.1.0"
+description = "The support package of the Arm machines and Cortex-M cores: the Cortex-M cycle-counter driver, the CMSDK and PL022 drivers of the MPS2 boards, and the two MPS2 machines QEMU emulates.  The chip packages of the nRF5340 and the two nRF54 chips read the drivers as `bsp-arm:blocks`."
+license     = "Apache-2.0 AND LicenseRef-Arm-SVD"
+stability   = "experimental"
+category    = "embedded"
+layer       = "host"
+tags        = ["bsp", "arm", "cortex-m", "mps2", "qemu", "drivers"]
+repository  = "https://github.com/novolang/bsp"
+maintainers = ["novo-lang"]
+novo        = ">= 0.26.4"
+
+# The vendor the package supports.  The directory holds `blocks/`, the
+# drivers of the Cortex-M cores and the MPS2 boards; `mps2/runtime/` and the
+# two machines below `mps2/`, `mps2-an386` and `mps2-an505`
+# (docs/manifest.md#package-kinds).
+[support]
+vendor = "arm"

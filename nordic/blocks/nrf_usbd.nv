@@ -1,0 +1,651 @@
+// nrf_usbd — the nRF52840's USB device controller, USBD, as a full-speed
+// USB device that the host enumerates as a Bluetooth controller (the
+// BLE HCI USB transport, Bluetooth Core Vol 4 Part B § 2).
+//
+// The driver is written from the nRF52840 Product Specification v1.11,
+// § 6.35 (USBD) and § 5.3 (POWER's USB regulator), after reading
+// Nordic's nrfx_usbd and Zephyr's nrf_usbd_common, which carry Nordic's
+// errata fixes, and Embassy's embassy-nrf usb driver.  It polls: the
+// program calls `hal.usb.poll()` from its loop, and nothing is serviced
+// between two calls.  No method allocates: a packet moves through a
+// `Vec[u8; 64]` the caller owns, and the buffers EasyDMA reads and
+// writes are `static` arrays in RAM.
+//
+// ## Bringing the device up
+//
+// `init` starts the 64 MHz crystal oscillator (HFXO), which the USBD
+// needs before its pull-up may be enabled, enables the USBD and waits
+// for EVENTCAUSE.READY, the sign that its internal reset is done.
+// `attach` connects the device to the bus: when the POWER block sees
+// VBUS on the nRF USB connector (USBREGSTATUS.VBUSDETECT), it waits for
+// the USB regulator's output (USBREGSTATUS.OUTPUTRDY, or the USBPWRRDY
+// event that announced it), drops the D+ pull-up for 100 ms so a host
+// that saw the device before sees it leave, and enables the pull-up,
+// after which the host resets the bus and enumerates.  Without VBUS,
+// `attach` returns at once and the device stays unconnected; a program
+// calls it again to retry.
+//
+// ## The errata
+//
+// From Nordic's errata sheet for the nRF52840, with nrfx's revision
+// checks.  The driver serves the nRF52840 alone, so it reads the chip's
+// revision and not its part: the FICR's word at 0x10000134, 0 for the
+// Engineering A samples and 1 to 5 for the revisions after them.
+//
+//   - 171 (USBD might not reach its active state), every revision:
+//     around ENABLE, the register at 0x4006EC14 is 0xC0, unlocked by
+//     0x9375 at 0x4006EC00, and 0 after READY;
+//   - 187 (USB cannot be enabled), revision 1 and later: the same around
+//     ENABLE with 0x4006ED14 at 3, then 0;
+//   - 199 (USBD cannot receive tasks during DMA), every revision: the
+//     register at 0x40027C1C is 0x82 while an EasyDMA transfer runs and
+//     0 after it;
+//   - 104, 154 and 200 concern the Engineering A samples only (EPDATA
+//     not always generated, a setup stage acknowledged without the task,
+//     SIZE.EPOUT not writable), which nrfx stopped supporting; they are
+//     not applied, and the driver does not serve those samples;
+//   - 211 concerns a device that resumes from suspend, which this
+//     driver never enters, and 223 is not an erratum of the nRF52840
+//     (Nordic lists it for the nRF52820 and nRF52833); neither is
+//     applied.
+//
+// ## EasyDMA
+//
+// The USBD moves a packet between its endpoint buffer and RAM by
+// EasyDMA, one transfer at a time: a transfer starts with a STARTEPIN
+// or STARTEPOUT task and ends with the ENDEPIN or ENDEPOUT event, and
+// the driver starts the next only after that event, with erratum 199's
+// write around each.  EasyDMA reads RAM only, so a descriptor is copied
+// into a RAM buffer before it is sent.  An IN packet then waits in the
+// endpoint until the host takes it: EP0DATADONE on endpoint 0, the
+// endpoint's bit in EPDATASTATUS on the others.  On endpoints 1 to 7
+// the wait has a bound of one second, after which the packet is
+// withdrawn and the write answers false.  An OUT packet on
+// endpoints 1 to 7 lands in the endpoint's buffer, sets its bit in
+// EPDATASTATUS, and the endpoint answers NAK until EasyDMA has moved
+// it, so a packet `poll` has moved and the program has not read holds
+// back the next.
+//
+// ## The control pipe
+//
+// `poll` services a bus reset first, then a SETUP packet, then the data
+// stage of an HCI command, then the OUT endpoints.  A bus reset leaves
+// the device unconfigured with endpoint 0 alone enabled.  The requests
+// answered on endpoint 0:
+//
+//   - GET_DESCRIPTOR of the device, the configuration (with its
+//     interface and endpoints) and strings 0 to 2, at most the length
+//     the host asked for; another descriptor is stalled;
+//   - SET_ADDRESS, which the USBD applies itself, and the driver
+//     acknowledges;
+//   - SET_CONFIGURATION, acknowledged before the endpoints are enabled:
+//     a write to EPINEN while the status stage is in flight loses the
+//     acknowledgement, and the host gives up on the request.  A value
+//     other than 0 enables endpoint 1 IN, endpoint 2 IN and endpoint 2
+//     OUT, and lets endpoint 2 OUT accept a packet;
+//   - GET_CONFIGURATION, GET_INTERFACE (always 0), SET_INTERFACE,
+//     GET_STATUS (self-powered for the device, 0 for an interface or an
+//     endpoint), and CLEAR_FEATURE and SET_FEATURE, which are
+//     acknowledged and change nothing;
+//   - the HCI transport's class request, an HCI command of 1 to 64
+//     bytes in the data stage; the command is queued, four deep, for
+//     `read_hci_cmd`, and a command that finds the queue full is
+//     dropped;
+//   - anything else is stalled.
+//
+// ## The class
+//
+// The device is 1915:520F, "NovoBLE" "BLE HCI USB", USB 2.0 at full
+// speed, class 0xE0/0x01/0x01 (Wireless Controller, RF Controller,
+// Bluetooth), which Linux's btusb driver binds as an HCI device.  One
+// configuration of one interface with three endpoints: 1 IN interrupt
+// for HCI events, 2 OUT bulk and 2 IN bulk for ACL data, each of 64
+// bytes; HCI commands arrive on endpoint 0.
+//
+// ## Not included
+//
+// Isochronous endpoints, suspend and remote wakeup, endpoint halt,
+// control data stages longer than 64 bytes, and an interrupt handler.
+// The nRF52832 has no USBD; a board with it names no driver, and
+// `hal.usb` answers there as absent hardware.
+
+pub peripheral type NrfUsbdRegs
+    register TASKS_STARTEPIN[8] at 0x4 stride 4 : u32
+    register TASKS_STARTEPOUT[8] at 0x28 stride 4 : u32
+    register TASKS_EP0RCVOUT at 0x4C : u32
+    register TASKS_EP0STATUS at 0x50 : u32
+    register TASKS_EP0STALL at 0x54 : u32
+    register EVENTS_USBRESET at 0x100 : u32
+    register EVENTS_ENDEPIN[8] at 0x108 stride 4 : u32
+    register EVENTS_EP0DATADONE at 0x128 : u32
+    register EVENTS_ENDEPOUT[8] at 0x130 stride 4 : u32
+    register EVENTS_EP0SETUP at 0x15C : u32
+    register EVENTCAUSE at 0x400 : u32
+    register EPDATASTATUS at 0x46C : u32
+    register BMREQUESTTYPE at 0x480 : u32
+    register BREQUEST at 0x484 : u32
+    register WVALUEL at 0x488 : u32
+    register WVALUEH at 0x48C : u32
+    register WLENGTHL at 0x498 : u32
+    register WLENGTHH at 0x49C : u32
+    register SIZE_EPOUT[8] at 0x4A0 stride 4 : u32
+    register ENABLE at 0x500 : u32
+    register USBPULLUP at 0x504 : u32
+    register EPINEN at 0x510 : u32
+    register EPOUTEN at 0x514 : u32
+    register EPIN_PTR[8] at 0x600 stride 20 : u32
+    register EPIN_MAXCNT[8] at 0x604 stride 20 : u32
+    register EPOUT_PTR[8] at 0x700 stride 20 : u32
+    register EPOUT_MAXCNT[8] at 0x704 stride 20 : u32
+
+// The POWER block's USB regulator.
+pub peripheral type NrfUsbPower
+    register EVENTS_USBPWRRDY at 0x124 : u32
+    register USBREGSTATUS at 0x438 : u32
+
+// The CLOCK block's high-frequency clock.
+pub peripheral type NrfHfClock
+    register TASKS_HFCLKSTART at 0x0 : u32
+    register EVENTS_HFCLKSTARTED at 0x100 : u32
+    register HFCLKSTAT at 0x40C : u32
+
+// The buffers EasyDMA reads and writes: endpoint 0's two directions, one
+// IN packet of the other endpoints (one transfer at a time, and the
+// next starts only after the host has taken the last), and one OUT
+// packet of each of endpoints 0 to 7, endpoint n at 64 * n.  The queued
+// HCI commands, four of 64 bytes, are copies, which EasyDMA never
+// touches.
+static USBD_EP0_IN : [u8; 64]
+static USBD_EP0_OUT : [u8; 64]
+static USBD_EP_IN : [u8; 64]
+static USBD_EP_OUT : [u8; 512]
+static USBD_HCI_CMDS : [u8; 256]
+// The length of each queued HCI command, slots 0 to 3, then of the OUT
+// packet each of endpoints 0 to 7 holds for `read_packet`, at 4 + n;
+// 0 is none.  A `static`, as the buffers are, so an image that does not
+// use the driver keeps none of it.
+static USBD_LENS : [u8; 12]
+
+// The descriptors, byte for byte.  The device: USB 2.0, the Bluetooth
+// class triple, 64-byte packets on endpoint 0, 1915:520F version 1.00,
+// manufacturer string 1, product string 2, no serial number, one
+// configuration.
+let DEVICE_DESC = "\x12\x01\x00\x02\xE0\x01\x01\x40\x15\x19\x0F\x52\x00\x01\x01\x02\x00\x01"
+let DEVICE_DESC_LEN = 18
+
+// The configuration, 39 bytes: one interface, value 1, self-powered,
+// 100 mA; the interface with three endpoints and the class triple;
+// endpoint 0x81 interrupt of 64 bytes every 1 ms; 0x02 bulk and 0x82
+// bulk of 64 bytes.
+let CONFIG_DESC = "\x09\x02\x27\x00\x01\x01\x00\xC0\x32\x09\x04\x00\x00\x03\xE0\x01\x01\x00\x07\x05\x81\x03\x40\x00\x01\x07\x05\x02\x02\x40\x00\x00\x07\x05\x82\x02\x40\x00\x00"
+let CONFIG_DESC_LEN = 39
+
+// String 0, the languages: US English.  Strings 1 and 2 in UTF-16LE:
+// "NovoBLE" and "BLE HCI USB".
+let STRING_LANG = "\x04\x03\x09\x04"
+let STRING_LANG_LEN = 4
+let STRING_MANUFACTURER = "\x10\x03N\x00o\x00v\x00o\x00B\x00L\x00E\x00"
+let STRING_MANUFACTURER_LEN = 16
+let STRING_PRODUCT = "\x18\x03B\x00L\x00E\x00 \x00H\x00C\x00I\x00 \x00U\x00S\x00B\x00"
+let STRING_PRODUCT_LEN = 24
+
+// bmRequestType's direction and type, and the requests (USB 2.0
+// § 9.4; the HCI command is the transport's class request 0).
+let REQ_DIR_IN = 0x80
+let REQ_TYPE_MASK = 0x60
+let REQ_TYPE_CLASS = 0x20
+let REQ_GET_STATUS = 0x00
+let REQ_CLEAR_FEATURE = 0x01
+let REQ_SET_FEATURE = 0x03
+let REQ_SET_ADDRESS = 0x05
+let REQ_GET_DESCRIPTOR = 0x06
+let REQ_GET_CONFIGURATION = 0x08
+let REQ_SET_CONFIGURATION = 0x09
+let REQ_GET_INTERFACE = 0x0A
+let REQ_SET_INTERFACE = 0x0B
+let REQ_HCI_COMMAND = 0x00
+let DESC_DEVICE = 0x01
+let DESC_CONFIGURATION = 0x02
+let DESC_STRING = 0x03
+
+// EVENTCAUSE.READY, USBREGSTATUS's VBUSDETECT and OUTPUTRDY, and
+// HFCLKSTAT's source and state, both 1 when the crystal runs.
+let EVENTCAUSE_READY = 0x800
+let VBUSDETECT = 1
+let OUTPUTRDY = 2
+let HFCLK_XTAL_RUNNING = 0x10001
+
+// The packet size of every endpoint, and the depth of the HCI command
+// queue.
+let PACKET = 64
+let HCI_SLOTS = 4
+
+// How long `write_packet` waits for the host to take a packet, and the
+// step it reads EPDATASTATUS at, in microseconds.  A host reads an
+// endpoint only while a driver of its own wants data from it: Linux's
+// btusb stops reading endpoint 1 when it closes its HCI device, which it
+// does when a command fails, and a program on the host reads endpoint 2
+// IN only while it waits for a packet.  Without a bound, a packet
+// written then would hold the program in the wait for good.  The host
+// polls an interrupt endpoint of this device every millisecond and a
+// bulk endpoint as often as the bus allows, so a host that reads takes
+// a packet within a few milliseconds, and one second means it does not.
+// The wait polls, spends WRITE_POLL_US in the board's delay between two
+// polls, and ends when the board's clock, `hal.timer.ticks_us`, has
+// advanced one second since the write.
+let WRITE_WAIT_US = 1000000
+let WRITE_POLL_US = 50
+
+// The FICR's revision word, and the errata registers.
+let FICR_REVISION = 0x10000134
+let ERRATA_UNLOCK = 0x4006EC00
+let ERRATA_UNLOCK_KEY = 0x9375
+let ERRATA_171_REG = 0x4006EC14
+let ERRATA_187_REG = 0x4006ED14
+let ERRATA_199_REG = 0x40027C1C
+// The USBD's internal register window that withdrawing an IN packet
+// writes through: a selector, and the selected register's value.
+let USBD_INTERNAL_SELECT = 0x40027800
+let USBD_INTERNAL_VALUE = 0x40027804
+
+// What the driver keeps between calls.
+var usb_initialised = false
+var usb_pullup_set = false
+var usb_configured = false
+// The length of the HCI command whose data stage is awaited, 0 when none.
+var ep0_out_pending = 0
+// The HCI command queue: the next to read and the next free slot.
+var hci_head = 0
+var hci_tail = 0
+
+// The USB device: the USBD, and the POWER and CLOCK blocks it needs.
+pub @value
+struct NrfUsbd
+    usbd: NrfUsbdRegs
+    power: NrfUsbPower
+    clock: NrfHfClock
+
+impl NrfUsbd
+    // Starts the crystal and enables the USBD, once.
+    @no_alloc
+    fn init(self) [hw, mutate]
+        if usb_initialised
+            return
+        // The start task is harmless when the crystal already runs, and
+        // HFCLKSTAT then says so if the event was taken by another part
+        // of the program.
+        self.clock.tasks_hfclkstart_write(1)
+        while self.clock.events_hfclkstarted_read() == 0 and (self.clock.hfclkstat_read() & HFCLK_XTAL_RUNNING) != HFCLK_XTAL_RUNNING
+            pass
+        self.usbd.eventcause_write(EVENTCAUSE_READY)
+        if errata_187()
+            errata_write(ERRATA_187_REG, 3)
+        errata_write(ERRATA_171_REG, 0xC0)
+        self.usbd.enable_write(1)
+        while (self.usbd.eventcause_read() & EVENTCAUSE_READY) == 0
+            pass
+        self.usbd.eventcause_write(EVENTCAUSE_READY)
+        errata_write(ERRATA_171_REG, 0)
+        if errata_187()
+            errata_write(ERRATA_187_REG, 0)
+        usb_initialised = true
+
+    // Connects the device to the bus when VBUS is present; returns at
+    // once without it.
+    @no_alloc
+    fn attach(self) [hw, mutate]
+        if not usb_initialised
+            self.init()
+        if self.vbus()
+            // The regulator's output is ready, or the cable went while
+            // it started, and the pull-up then does nothing.
+            while (self.power.usbregstatus_read() & OUTPUTRDY) == 0 and self.power.events_usbpwrrdy_read() == 0 and self.vbus()
+                pass
+            self.power.events_usbpwrrdy_write(0)
+            // A host that saw the device before sees it leave: the hub's
+            // disconnect debounce is 25 to 50 ms, so 100 ms is a clear
+            // disconnect.
+            self.usbd.usbpullup_write(0)
+            hal.timer.delay_ms(100)
+            self.usbd.usbpullup_write(1)
+            usb_pullup_set = true
+
+    // Disconnects the device from the bus.
+    @no_alloc
+    fn detach(self) [hw, mutate]
+        if not usb_pullup_set
+            return
+        self.usbd.usbpullup_write(0)
+        usb_pullup_set = false
+
+    // True once the host has selected the configuration, until a bus
+    // reset or SET_CONFIGURATION(0).
+    @no_alloc
+    fn is_configured(self) -> Bool [hw, mutate]
+        usb_configured
+
+    // Services what the bus has done since the last call: a reset, a
+    // SETUP packet, the data stage of an HCI command, and the OUT
+    // packets.  True when anything was serviced.
+    @no_alloc
+    fn poll(self) -> Bool [hw, mutate]
+        if not usb_initialised
+            return false
+        var worked = false
+        if self.usbd.events_usbreset_read() != 0
+            self.usbd.events_usbreset_write(0)
+            usb_configured = false
+            ep0_out_pending = 0
+            self.usbd.epinen_write(1)
+            self.usbd.epouten_write(1)
+            for n in 0..8
+                set_len(4 + n, 0)
+            worked = true
+        if self.usbd.events_ep0setup_read() != 0
+            self.usbd.events_ep0setup_write(0)
+            self.setup()
+            worked = true
+        if ep0_out_pending > 0 and self.usbd.events_ep0datadone_read() != 0
+            self.usbd.events_ep0datadone_write(0)
+            self.hci_command_in()
+            worked = true
+        if usb_configured
+            let ready = self.usbd.epdatastatus_read()
+            for n in 1..8
+                if (ready & (1 << (16 + n))) != 0 and len_of(4 + n) == 0
+                    self.usbd.epdatastatus_write(1 << (16 + n))
+                    set_len(4 + n, self.dma_out(n, addr_of(USBD_EP_OUT) + PACKET * n))
+                    worked = true
+        worked
+
+    // Sends `pkt`'s bytes, at most 64, as one packet on IN endpoint
+    // `ep` (1 to 7, with or without the direction bit) and waits until
+    // the host has taken it, for at most WRITE_WAIT_US.  False when the
+    // device is not configured, for another endpoint, when the bus is
+    // reset or VBUS goes before the host takes the packet, and when the
+    // host has not taken it within the bound; the packet is then
+    // withdrawn from the endpoint, so the host never reads it later.
+    @no_alloc
+    fn write_packet(self, ep: Int, var pkt: Vec[u8; 64]) -> Bool [hw, mutate]
+        if not usb_configured
+            return false
+        let n = ep & 0x0F
+        if n < 1 or n > 7
+            return false
+        let count = pkt.len()
+        let at = addr_of(USBD_EP_IN)
+        for i in 0..count
+            hw.mem_write8(at + i, pkt[i] as Int)
+        let bit = 1 << n
+        self.usbd.epdatastatus_write(bit)
+        self.dma_in(n, at, count)
+        let since = hal.timer.ticks_us()
+        while (self.usbd.epdatastatus_read() & bit) == 0
+            if self.bus_lost()
+                // cov: skip — runs only when the host resets the bus or the cable is pulled while a packet waits for it
+                return false
+            if hal.timer.ticks_us() - since >= WRITE_WAIT_US
+                disarm_in(n)
+                return false
+            hal.timer.delay_us(WRITE_POLL_US)
+        self.usbd.epdatastatus_write(bit)
+        true
+
+    // Replaces `pkt`'s bytes with the packet OUT endpoint `ep` (1 to 7)
+    // holds and answers its length, or -1 when it holds none.  The
+    // endpoint then takes the host's next packet, which a later `poll`
+    // moves.
+    @no_alloc
+    fn read_packet(self, ep: Int, var pkt: Vec[u8; 64]) -> Int [hw, mutate]
+        pkt.clear()
+        if not usb_configured
+            return -1
+        let n = ep & 0x0F
+        if n < 1 or n > 7
+            return -1
+        let len = len_of(4 + n)
+        if len == 0
+            return -1
+        let at = addr_of(USBD_EP_OUT) + PACKET * n
+        for i in 0..len
+            let _ = pkt.push(hw.mem_read8(at + i) as u8)
+        set_len(4 + n, 0)
+        len
+
+    // Replaces `cmd`'s bytes with the oldest queued HCI command and
+    // answers its length, or -1 when the queue is empty.
+    @no_alloc
+    fn read_hci_cmd(self, var cmd: Vec[u8; 64]) -> Int [hw, mutate]
+        cmd.clear()
+        if hci_head == hci_tail
+            return -1
+        let len = len_of(hci_head)
+        let at = addr_of(USBD_HCI_CMDS) + PACKET * hci_head
+        for i in 0..len
+            let _ = cmd.push(hw.mem_read8(at + i) as u8)
+        hci_head = (hci_head + 1) % HCI_SLOTS
+        len
+
+    // ── Endpoint 0 ───────────────────────────────────────────────────
+
+    // One SETUP packet: answered, acknowledged or stalled.
+    @no_alloc
+    fn setup(self) [hw, mutate]
+        let req_type = self.usbd.bmrequesttype_read() & 0xFF
+        let req = self.usbd.brequest_read() & 0xFF
+        let value = (self.usbd.wvaluel_read() & 0xFF) | ((self.usbd.wvalueh_read() & 0xFF) << 8)
+        let length = (self.usbd.wlengthl_read() & 0xFF) | ((self.usbd.wlengthh_read() & 0xFF) << 8)
+        let is_in = (req_type & REQ_DIR_IN) != 0
+        // False when the host moved on before it took the data stage,
+        // which then gets no status stage.
+        var answered = true
+        if req == REQ_GET_DESCRIPTOR and is_in
+            let kind = (value >> 8) & 0xFF
+            let index = value & 0xFF
+            if kind == DESC_DEVICE
+                answered = self.send_desc(DEVICE_DESC, DEVICE_DESC_LEN, length)
+            else if kind == DESC_CONFIGURATION
+                // The host asks for the first 9 bytes to learn the total
+                // length, then for all of it.
+                answered = self.send_desc(CONFIG_DESC, CONFIG_DESC_LEN, length)
+            else if kind == DESC_STRING and index == 0
+                answered = self.send_desc(STRING_LANG, STRING_LANG_LEN, length)
+            else if kind == DESC_STRING and index == 1
+                answered = self.send_desc(STRING_MANUFACTURER, STRING_MANUFACTURER_LEN, length)
+            else if kind == DESC_STRING and index == 2
+                answered = self.send_desc(STRING_PRODUCT, STRING_PRODUCT_LEN, length)
+            else
+                self.usbd.tasks_ep0stall_write(1)
+                return
+        else if req == REQ_SET_ADDRESS
+            // The USBD takes the address itself, after the status stage.
+            pass
+        else if req == REQ_SET_CONFIGURATION
+            usb_configured = value != 0
+            self.usbd.tasks_ep0status_write(1)
+            if usb_configured
+                self.usbd.epinen_write(self.usbd.epinen_read() | 0x7)
+                self.usbd.epouten_write(self.usbd.epouten_read() | 0x5)
+                // Writing SIZE.EPOUT lets the endpoint accept its first
+                // packet; after that, each EasyDMA transfer out of it
+                // does.
+                self.usbd.size_epout_write(2, 0)
+            return
+        else if req == REQ_GET_CONFIGURATION and is_in
+            answered = self.send_byte(if usb_configured then 1 else 0, length)
+        else if req == REQ_GET_INTERFACE and is_in
+            answered = self.send_byte(0, length)
+        else if req == REQ_SET_INTERFACE
+            pass
+        else if req == REQ_GET_STATUS and is_in
+            hw.mem_write8(addr_of(USBD_EP0_IN), if (req_type & 0x1F) == 0 then 1 else 0)
+            hw.mem_write8(addr_of(USBD_EP0_IN) + 1, 0)
+            answered = self.send_ep0(min_of(2, length))
+        else if req == REQ_CLEAR_FEATURE or req == REQ_SET_FEATURE
+            pass
+        else if (req_type & REQ_TYPE_MASK) == REQ_TYPE_CLASS and req == REQ_HCI_COMMAND and not is_in and length > 0 and length <= PACKET
+            // The command's bytes come in the data stage; `poll` moves
+            // them when EP0DATADONE says they are in, then acknowledges
+            // the status stage.
+            self.usbd.events_ep0datadone_write(0)
+            ep0_out_pending = length
+            self.usbd.tasks_ep0rcvout_write(1)
+            return
+        else
+            self.usbd.tasks_ep0stall_write(1)
+            return
+        if answered
+            self.usbd.tasks_ep0status_write(1)
+
+    // The data stage of an HCI command is in endpoint 0's buffer: moved
+    // to RAM, queued, and the status stage acknowledged.
+    @no_alloc
+    fn hci_command_in(self) [hw, mutate]
+        let want = ep0_out_pending
+        ep0_out_pending = 0
+        let len = min_of(self.usbd.size_epout_read(0), want)
+        let got = self.dma_out_ep0(len)
+        let next = (hci_tail + 1) % HCI_SLOTS
+        if next != hci_head
+            let at = addr_of(USBD_HCI_CMDS) + PACKET * hci_tail
+            for i in 0..got
+                hw.mem_write8(at + i, hw.mem_read8(addr_of(USBD_EP0_OUT) + i))
+            set_len(hci_tail, got)
+            hci_tail = next
+        self.usbd.tasks_ep0status_write(1)
+
+    // Sends the first `len` bytes of descriptor `desc`, at most the
+    // `length` the host asked for.
+    @no_alloc
+    fn send_desc(self, desc: Str, len: Int, length: Int) -> Bool [hw, mutate]
+        let n = min_of(min_of(len, length), PACKET)
+        for i in 0..n
+            hw.mem_write8(addr_of(USBD_EP0_IN) + i, str.byte_at_or(desc, i, 0))
+        self.send_ep0(n)
+
+    @no_alloc
+    fn send_byte(self, b: Int, length: Int) -> Bool [hw, mutate]
+        hw.mem_write8(addr_of(USBD_EP0_IN), b)
+        self.send_ep0(min_of(1, length))
+
+    // Sends endpoint 0's IN buffer's first `n` bytes as the data stage
+    // and waits for the host to take them.  False when the host moves
+    // on first: a new SETUP, a bus reset or VBUS gone.
+    @no_alloc
+    fn send_ep0(self, n: Int) -> Bool [hw, mutate]
+        self.usbd.events_ep0datadone_write(0)
+        self.dma_in(0, addr_of(USBD_EP0_IN), n)
+        while self.usbd.events_ep0datadone_read() == 0
+            if self.bus_lost() or self.usbd.events_ep0setup_read() != 0
+                // cov: skip — runs only when the host abandons a control transfer before its data stage, which a host does after a fault
+                return false
+        self.usbd.events_ep0datadone_write(0)
+        true
+
+    // ── EasyDMA ──────────────────────────────────────────────────────
+
+    // Moves `n` bytes from RAM at `at` into IN endpoint `ep`'s buffer.
+    @no_alloc
+    fn dma_in(self, ep: Int, at: Int, n: Int) [hw]
+        self.usbd.epin_ptr_write(ep, at)
+        self.usbd.epin_maxcnt_write(ep, n)
+        self.usbd.events_endepin_write(ep, 0)
+        dma_start()
+        self.usbd.tasks_startepin_write(ep, 1)
+        while self.usbd.events_endepin_read(ep) == 0
+            pass
+        self.usbd.events_endepin_write(ep, 0)
+        dma_end()
+
+    // Moves the packet OUT endpoint `ep` (1 to 7) holds into RAM at
+    // `at` and answers its length.  MAXCNT must equal SIZE.EPOUT.
+    @no_alloc
+    fn dma_out(self, ep: Int, at: Int) -> Int [hw]
+        let n = min_of(self.usbd.size_epout_read(ep), PACKET)
+        self.usbd.epout_ptr_write(ep, at)
+        self.usbd.epout_maxcnt_write(ep, n)
+        self.usbd.events_endepout_write(ep, 0)
+        dma_start()
+        self.usbd.tasks_startepout_write(ep, 1)
+        while self.usbd.events_endepout_read(ep) == 0
+            pass
+        self.usbd.events_endepout_write(ep, 0)
+        dma_end()
+        n
+
+    @no_alloc
+    fn dma_out_ep0(self, n: Int) -> Int [hw]
+        self.usbd.epout_ptr_write(0, addr_of(USBD_EP0_OUT))
+        self.usbd.epout_maxcnt_write(0, n)
+        self.usbd.events_endepout_write(0, 0)
+        dma_start()
+        self.usbd.tasks_startepout_write(0, 1)
+        while self.usbd.events_endepout_read(0) == 0
+            pass
+        self.usbd.events_endepout_write(0, 0)
+        dma_end()
+        n
+
+    // ── The bus ──────────────────────────────────────────────────────
+
+    @no_alloc
+    fn vbus(self) -> Bool [hw]
+        (self.power.usbregstatus_read() & VBUSDETECT) != 0
+
+    // True when the host is gone for the transfer under way: the bus
+    // was reset, or the cable pulled.
+    @no_alloc
+    fn bus_lost(self) -> Bool [hw]
+        self.usbd.events_usbreset_read() != 0 or not self.vbus()
+
+@no_alloc
+fn len_of(i: Int) -> Int [hw]
+    hw.mem_read8(addr_of(USBD_LENS) + i)
+
+@no_alloc
+fn set_len(i: Int, n: Int) [hw]
+    hw.mem_write8(addr_of(USBD_LENS) + i, n)
+
+// Erratum 199's write around each EasyDMA transfer, with the fences
+// that keep the program's stores to the buffer before the start and its
+// loads from it after the end.
+@no_alloc
+fn dma_start() [hw]
+    hw.compiler_fence()
+    hw.mmio_write(ERRATA_199_REG, 32, 0x82)
+
+@no_alloc
+fn dma_end() [hw]
+    hw.mmio_write(ERRATA_199_REG, 32, 0)
+    hw.compiler_fence()
+
+// Withdraws the packet IN endpoint `n` (1 to 7) holds for the host, so
+// the endpoint answers NAK until the next packet.  The USBD has no
+// documented task for it; the write is Nordic's, from nrfx_usbd's
+// endpoint abort: the endpoint's internal register (0x7B6 for endpoint
+// 1, two apart after it) selected through the register at 0x800, and
+// bit 1 set in the value at 0x804, read back to finish the write.
+@no_alloc
+fn disarm_in(n: Int) [hw]
+    hw.mmio_write(USBD_INTERNAL_SELECT, 32, 0x7B6 + 2 * (n - 1))
+    let v = hw.mmio_read(USBD_INTERNAL_VALUE, 32) & 0xFF
+    hw.mmio_write(USBD_INTERNAL_VALUE, 32, hw.mmio_read(USBD_INTERNAL_VALUE, 32) | v | 2)
+    let _ = hw.mmio_read(USBD_INTERNAL_VALUE, 32)
+
+// Errata 171 and 187 write their register behind the unlock key, which
+// is written first only while the unlock register reads 0.
+@no_alloc
+fn errata_write(reg: Int, v: Int) [hw]
+    if hw.mmio_read(ERRATA_UNLOCK, 32) == 0
+        hw.mmio_write(ERRATA_UNLOCK, 32, ERRATA_UNLOCK_KEY)
+    hw.mmio_write(reg, 32, v)
+    hw.mmio_write(ERRATA_UNLOCK, 32, ERRATA_UNLOCK_KEY)
+
+// Erratum 187 is on every revision after the Engineering A samples.
+@no_alloc
+fn errata_187() -> Bool [hw]
+    hw.mmio_read(FICR_REVISION, 32) != 0
+
+@no_alloc
+fn min_of(a: Int, b: Int) -> Int
+    if a < b then a else b

@@ -1,0 +1,656 @@
+// nrf54/radio_nrf54.nv — the `Radio` and `Timebase` of the nRF54LM20: the
+// RADIO peripheral at LE 1M, TIMER10 as the Link Layer's clock, and the DPPI
+// channels that stamp the radio's events into the timer.  The radio program that
+// uses them is `controller/ll_air.nv`; this file is the part of it that knows a
+// register.
+//
+// The interframe spacing.  Both turn-arounds of an exchange, the end of an
+// advertisement to the receiver and the end of a request to the answer, are
+// the radio's own: the shortcuts PHYEND to DISABLE and DISABLED to TXEN or
+// RXEN, with READY to START, and TIFS set to 150 microseconds, make the radio
+// start the next packet 150 microseconds after the last bit of the last one
+// (nRF54LM20A Product Specification, Interframe spacing).  The Product
+// Specification qualifies this for the Legacy ramp-up mode (TIMING.RU = 0),
+// which is the mode the program uses.  `arm` writes the shortcuts.  The start of a
+// Connected Isochronous Stream's subevent is the exception: the program times it itself,
+// and the next subevent of a group can begin 150 microseconds (T_MSS_CIS) after the last
+// packet of the one before, which the legacy ramp-up of 140 and the program's own work do
+// not fit, so `ramp(true)` selects the fast
+// ramp-up (RU = 1, about 40 microseconds from TXEN or RXEN to READY) for that start, and
+// `ramp(false)` returns to the legacy one once the packet has begun, before the turn-around
+// the radio makes by itself.
+//
+// The ramp-up of the transmitter in the Legacy mode is 140 microseconds, which
+// is why the transmitter of an answer can be armed while the request arrives
+// and taken back (`halt`) before it starts.
+//
+// The clock.  The Link Layer's time is TIMER10, which counts the 32 MHz
+// crystal; `now_us` extends its 32 bits (134 seconds) to 64 and answers
+// microseconds.  The GRTC behind `hal.timer` runs from the 32.768 kHz crystal
+// since the CLKCFG fix (about 13 ppm against TIMER10) and would also meet the
+// 500 ppm a Peripheral may assume of a Central; TIMER10 stays because the
+// radio's DPPI captures and compares use it at 32 MHz and the Link Layer owns
+// it alone.
+//
+// The measurements.  RADIO's PHYEND and ADDRESS are captured by TIMER10
+// through DPPI.  The turn-around of an answer is the time from the PHYEND of
+// the request to the ADDRESS of the answer, less the 40 microseconds of
+// preamble and access address; the time of an access address (`address_mark`
+// and `mark_us`) is the capture of its ADDRESS event.
+//
+// Errata of Revision 1 this program honours: erratum 20 (constant latency
+// from before TXEN or RXEN to after the radio is disabled: `hold` and
+// `release`), erratum 39 (the PLL before the oscillator), erratum 49 (constant
+// latency covers it; S1 is not included in the packet).
+//
+// The PHYs.  `phy` selects the mode of the RADIO (MODE: Ble_1Mbit, Ble_2Mbit, Ble_LR125Kbit for
+// S=8 and Ble_LR500Kbit for S=2) and, with it, the preamble (PCNF0.PLEN: 8 bits, 16 bits, the
+// long range preamble with the coding indicator CILEN 2 and TERMLEN 3 of the LE Coded PHY).
+// A receiver reads either coding of the LE Coded PHY, so only the transmitter's choice sets the
+// mode.  The interframe space register is written the same for every PHY and coding but LE Coded:
+// with S=2 as the transmitter's coding it is `TIFS_S2_LATE_US` shorter, and after a packet that is S=2,
+// whichever the transmitter's coding, `TIFS_S2_AFTER_S2_US` longer (`tifs_reg_of`; `wait_rx` reads the
+// coding of the packet on air from PDUSTAT.CISTAT and writes the register before the packet ends).
+// The ramp-ups of the transmitter (TXEN to the first bit) are 139 microseconds at LE 1M and 143 at LE 2M
+// (the vendor's own Link Layer for the part has 140.9 and 144.9 with the interframe space in hardware, less
+// the two microseconds the DK showed at LE 1M) and 116 at LE Coded with either coding: the anchors of a
+// Central that changes PHY (Ellisys capture of 2026-11-22) moved by -4.1 microseconds from LE 2M to S=8 and
+// by -10.1 from S=8 to S=2 with 120 and 130, the vendor's 121.8 and 132.2 less two; with 116 the shifts read -0.2 to +0.4 us (n=9).  The receiver's ramp-up
+// is at most 145 microseconds, inside the lead of 170.
+//
+// The radio's buffers: RAM for the packets the radio moves, five of 260 octets
+// (`BUF_TX`, `BUF_RX`, `BUF_ANS`, `BUF_CUR`, `BUF_NXT`), at 260 octets from one
+// another: a data PDU is at most 257 octets, with the header, 251 octets of payload and the
+// MIC, which a copy by words rounds up to 260.
+
+use ll_pdu
+use ll_radio
+use ll_phy
+use pdu_mem
+use nrf54_radio
+use nrf54_dppic
+
+// The microseconds from TXEN to the first bit with the Legacy ramp-up.  The
+// datasheet's tTXEN for BLE 1M with a TIFS of 150 microseconds is 140 typically;
+// the advertisements the DK sent started 138.5 microseconds after TXEN by the
+// TIMER10 capture of their ADDRESS event, so TXEN is written 139 before the
+// time planned.
+// The program's work on one octet of a payload, in nanoseconds (`Radio.octet_work_ns`): the loops of `ll_iso.nv` that cut an SDU
+// into payloads and put the payloads back together take 0.46 to 0.72 microseconds an octet on this chip at 128 MHz (462 ns for a
+// copy from field to field, 718 for one between two buffers and 985 for one that appends through a call, measured on the DK), and
+// the work between two subevents of an encrypted stream takes more: the cipher opens the payload received and seals the next.  Measured
+// on the DK on 2026-11-23 with two payloads of 155 octets: 573 microseconds on average and 885 at most between two subevents, 1.9 to
+// 2.9 microseconds an octet; 1.0, the average of 507 microseconds for 502 octets measured before, left 32 per cent of the subevents of
+// an encrypted stream starting late (up to 272 microseconds, outside the window the Peripheral listens in).  The figure is the
+// greatest of an encrypted stream: a gap that holds the average leaves half of the subevents late.
+const OCTET_WORK_NS = 3000
+
+const TX_RAMP_US = 139
+
+// The ramp-up of the receiver in the Legacy mode, at most, from RXEN to a receiver that listens; the longest
+// ramp-up of either direction on every PHY (the transmitter's are shorter, `TX_RAMP_US`).  The receiver is started this and
+// `ll_radio.RX_MARGIN_US` before the window opens.
+const RX_RAMP_US = 145
+
+// The microseconds the fast ramp-up (TIMING.RU = 1, about 40 microseconds from TXEN or RXEN to READY, Product
+// Specification, Radio timing) saves against the legacy one the leads above are for: 45 microseconds for the longest.
+const FAST_SAVING_US = 100
+
+// The value written to RADIO.TIFS.  The radio starts the next packet this many
+// microseconds after the PHYEND event of the last, and that event follows the
+// last bit on air by the receiver's delay, so the interframe space on air is
+// shorter than the register: an air meter measured a SCAN_REQ 148.4 us after
+// the advertisement it answered with 150 written, and 150.5 us with 152.
+const TIFS_REG_US = 152
+
+// The microseconds by which the radio starts a transmitter of LE Coded with S=2 later than one of the other codings after the same
+// register.  With the register at 152 the first bit of a packet of S=2 is on air 160.0 to 160.4 microseconds after the last bit of the
+// packet it answers when that packet is S=8, and that of a packet of S=8 150.1.  The ramp-ups of the two codings the program counts
+// are equal (`TX_RAMP_S2_US`, `TX_RAMP_S8_US`), so the difference belongs to the interframe space of the radio.
+const TIFS_S2_LATE_US = 10
+
+// The microseconds by which a transmitter of LE Coded answers earlier when the packet it answers is S=2 than when it is S=8, with the
+// same register.  With the register at 142 a transmitter of S=2 puts its first bit on air 150.0 to 150.5 microseconds after the last bit
+// of an S=8 packet and 146.0 to 146.25 after that of an S=2 packet; with the register at 152 a transmitter of S=8 puts it on air
+// 150.25 after an S=8 packet and 146.0 to 146.125 after an S=2 packet (Ellisys captures of 2026-11-22: the data channels, and the
+// AUX_SCAN_REQ and AUX_CONNECT_REQ after an S=2 AUX_ADV_IND).
+const TIFS_S2_AFTER_S2_US = 4
+
+// The microseconds by which the ADDRESS event of a packet the radio sends on LE Coded comes earlier than the 376 microseconds the
+// receiver's event comes after the first bit (`ll_phy.aa_end_us`).  The program takes the time of the first bit of a packet from the
+// mark of the event less this; with 376 for both, the start of every packet sent on LE Coded and the times counted from it, the
+// first anchor after an AUX_CONNECT_REQ and the AUX_CHAIN_IND PDUs after an AUX_ADV_IND, were 51 microseconds early; with 50 the first anchor reads -1.0 to -0.8 us
+// from the window start (n=3) and the chain PDUs -1.5 to -0.2 us from the announced offset (n=189) (Ellisys capture of 2026-11-22).
+const TX_ADDRESS_CODED_EARLY_US = 50
+
+// The value of PDUSTAT.CISTAT for a packet received at 500 kbit/s, that is S=2 (125 kbit/s, S=8, is 0).
+const CISTAT_S2 = 1
+
+// Spins before a wait on the radio is given up.
+const SPINS = 4000000
+
+// Spins before the CRC verdict of a packet that ended is given up.
+const CRC_SPINS = 10000
+
+// RAM for the five packet buffers, 260 octets each, and three octets to put the
+// first on a word boundary.  A sealed data PDU is at most 257 octets, and `pdu_mem.put`
+// copies it as 65 words, so the last buffer needs 260 octets; a buffer too short for what the
+// copy writes (as this array was at 32 octets) writes into whatever the linker placed next.
+static RFMEM : [u8; 1304]
+
+// The octets between two buffers.
+const BUF_STRIDE = 260
+
+// PCNF0 for LE 1M: LFLEN 8 bits, S0LEN 1 octet, S1 included by hardware, PLEN 8 bits.
+const PCNF0_1M = 8 + 256
+
+// The ramp-ups of the transmitter by PHY, microseconds from TXEN to the first bit as the
+// program counts them (LE 1M, LE 2M, LE Coded S=2, LE Coded S=8).
+const TX_RAMP_2M_US = 143
+const TX_RAMP_S2_US = 116
+const TX_RAMP_S8_US = 116
+
+// CLOCK registers (erratum 39 order).
+const CLOCK_EVENTS_XOTUNED = 0x5010E110
+
+// The core's cycle counter, DWT.CYCCNT.
+const DWT_CYCCNT = 0xE0001004
+
+// DPPI channels of the measurements: PHYEND and ADDRESS to TIMER10.
+const CH_PHYEND = 1
+const CH_ADDRESS = 2
+
+// The capture registers of TIMER10 that hold them.
+const CC_PHYEND = 1
+const CC_ADDRESS = 2
+
+// The register of TIMER10 that holds the counter now.
+const CC_NOW = 5
+
+// The clock's state: the last TIMER10 reading and the number of times the 32
+// bits have wrapped.  A reading is taken at least every 134 seconds, which
+// the main loop does many times a millisecond.
+@value
+struct Nrf54Air
+    last: Int
+    wraps: Int
+    phy: Int
+    s8: Bool
+    maxlen: Int
+    rssi: Int
+    fast: Bool
+
+@tier(embedded)
+fn air_new() -> Nrf54Air
+    Nrf54Air { last: 0, wraps: 0, phy: ll_phy.PHY_1M, s8: true, maxlen: ll_radio.ADV_MAXLEN, rssi: 127, fast: false }
+
+// ── The transmit power ──────────────────────────────────────────────
+
+// The level of RADIO.TXPOWER nearest `dbm` (nRF54LM20A Product Specification, TXPOWER): +8
+// to -10 dBm in steps of 1, then -12, -14, -16, -18, -20, -28, -40 and -46.  A level between
+// two is rounded up.
+fn snap_dbm(dbm: Int) -> Int
+    if dbm >= 8
+        return 8
+    if dbm >= -10
+        return dbm
+    if dbm >= -11
+        return -10
+    if dbm >= -13
+        return -12
+    if dbm >= -15
+        return -14
+    if dbm >= -17
+        return -16
+    if dbm >= -19
+        return -18
+    if dbm >= -24
+        return -20
+    if dbm >= -34
+        return -28
+    if dbm >= -43
+        return -40
+    -46
+
+// The TXPOWER value of a level `snap_dbm` returned.
+fn power_reg(dbm: Int) -> Int
+    match dbm
+        8 => 0x3F
+        7 => 0x39
+        6 => 0x33
+        5 => 0x2D
+        4 => 0x28
+        3 => 0x23
+        2 => 0x1F
+        1 => 0x1B
+        0 => 0x18
+        -1 => 0x15
+        -2 => 0x13
+        -3 => 0x11
+        -4 => 0x0F
+        -5 => 0x0D
+        -6 => 0x0B
+        -7 => 0x0A
+        -8 => 0x09
+        -9 => 0x08
+        -10 => 0x07
+        -12 => 0x06
+        -14 => 0x05
+        -16 => 0x04
+        -18 => 0x03
+        -20 => 0x02
+        -28 => 0x01
+        -40 => 0x130
+        _ => 0x110
+
+// ── The handles ─────────────────────────────────────────────────────
+
+fn radio() -> Nrf54RadioBle
+    Nrf54RadioBle { radio: Nrf54Radio { base: 0x5008A000 } }
+
+fn timer() -> Nrf54Timer
+    Nrf54Timer { base: 0x50085000 }
+
+fn dppic10() -> Nrf54Dppic
+    Nrf54Dppic { base: 0x50082000 }
+
+// The buffers, on word boundaries.
+fn mem() -> Int
+    (addr_of(RFMEM) + 3) & 0xFFFFFFFC
+
+fn buf_addr(buf: Int) -> Int
+    mem() + buf * BUF_STRIDE
+
+// ── Bring-up ────────────────────────────────────────────────────────
+
+// The reads of XOTUNED before `start_crystal` gives up on the crystal: about
+// two seconds at 128 MHz (one read and its test take about 0.5 microseconds).
+// The crystal tunes in under a millisecond; the bound only keeps a board
+// without the crystal from hanging.
+const XO_TUNE_SPINS = 4000000
+
+// Start the 32 MHz crystal (the PLL first, erratum 39) and wait for it to be
+// tuned.  The event XOTUNED is raised once per start of the crystal, and the
+// runtime's `serial_init` has started it already, so the event may be set
+// before this call: it is left as it is found.  Clearing it here made the
+// wait run to its bound (10 seconds, the first HCI command answered 11 seconds
+// after reset).
+fn start_crystal() [hw, mutate]
+    hw.mmio_write(0x5010E008, 32, 1)
+    hw.mmio_write(0x5010E000, 32, 1)
+    var spins = 0
+    while hw.mmio_read(CLOCK_EVENTS_XOTUNED, 32) == 0 and spins < XO_TUNE_SPINS
+        spins = spins + 1
+
+// The radio's set-up for the Link Layer: LE 1M, the advertising access
+// address and CRC, the Legacy ramp-up, 150 microseconds of TIFS, the
+// measurement channels, and the clock.
+fn air_init(var air: Nrf54Air) [hw, mutate]
+    hw.mem_write32(0xE000EDFC, hw.mem_read32(0xE000EDFC) | 0x1000000)
+    hw.mem_write32(0xE0001000, hw.mem_read32(0xE0001000) | 1)
+    start_crystal()
+    let r = radio()
+    r.configure_1m(ll_radio.ADV_ACCESS_ADDRESS, ll_radio.ADV_CRC_INIT, ll_radio.ADV_MAXLEN)
+    r.radio.timing_write(0)
+    r.radio.tifs_write(TIFS_REG_US)
+    air.last = 0
+    air.wraps = 0
+    air.phy = ll_phy.PHY_1M
+    air.maxlen = ll_radio.ADV_MAXLEN
+    let t = timer()
+    t.init(0)
+    t.start()
+    // PHYEND -> DPPIC10 channel 1 -> TIMER10 capture 1.
+    r.radio.publish_phyend_write(nrf54_dppic.dppi_link(CH_PHYEND))
+    t.capture_on(CC_PHYEND, CH_PHYEND)
+    dppic10().enable(CH_PHYEND)
+    // ADDRESS -> DPPIC10 channel 2 -> TIMER10 capture 2.
+    r.radio.publish_address_write(nrf54_dppic.dppi_link(CH_ADDRESS))
+    t.capture_on(CC_ADDRESS, CH_ADDRESS)
+    dppic10().enable(CH_ADDRESS)
+
+// ── The clock ───────────────────────────────────────────────────────
+
+// TIMER10 now, in 32 MHz ticks over 64 bits.
+fn now_ticks(var air: Nrf54Air) -> Int [hw, mutate]
+    let t = timer().now(CC_NOW)
+    if t < air.last
+        air.wraps = air.wraps + 1
+    air.last = t
+    int.shl(air.wraps, 32) | t
+
+impl Timebase[hw, mutate] for Nrf54Air
+    fn now_us(var self) -> Int [hw, mutate]
+        now_ticks(var self) / 32
+
+    fn stamp(var self) -> Int [hw, mutate]
+        timer().now(CC_NOW)
+
+    fn stamps_per_us(var self) -> Int [hw, mutate]
+        32
+
+    fn cycles(var self) -> Int [hw, mutate]
+        hw.mem_read32(DWT_CYCCNT)
+
+    fn wait_until(var self, t: Int) [hw, mutate]
+        for _ in 0..SPINS
+            if now_ticks(var self) / 32 >= t
+                break
+
+// ── The radio ───────────────────────────────────────────────────────
+
+// The value of RADIO.TIFS for a transmitter on `phy` and, on LE Coded, in the coding `s8` says, answering a packet that is S=2 when
+// `rx_s2` is true.
+fn tifs_reg_of(phy: Int, s8: Bool, rx_s2: Bool) -> Int
+    ll_radio.tifs_register_us(TIFS_REG_US, phy, s8, rx_s2, TIFS_S2_LATE_US, TIFS_S2_AFTER_S2_US)
+
+// The register for the answer to the packet on air, once its coding indicator is decoded: the program counts the ADDRESS of an LE
+// Coded packet after the CI and TERM1 fields (`ll_phy.aa_end_us`, 376 microseconds), and PDUSTAT.CISTAT then says the rate of the packet.
+fn tifs_for_packet(s8: Bool) [hw, mutate]
+    let r = radio()
+    let rx_s2 = (int.shr_logical(r.radio.pdustat_read(), 1) & 3) == CISTAT_S2
+    r.radio.tifs_write(tifs_reg_of(ll_phy.PHY_CODED, s8, rx_s2))
+
+// Write the mode and the preamble of `phy`.
+fn write_phy(phy: Int, s8: Bool) [hw, mutate]
+    let r = radio()
+    if phy == ll_phy.PHY_2M
+        r.radio.mode_write(4)
+        r.radio.pcnf0_write(PCNF0_1M | int.shl(1, 24))
+    else if phy == ll_phy.PHY_CODED
+        var mode = 6
+        if s8
+            mode = 5
+        r.radio.mode_write(mode)
+        r.radio.pcnf0_write(PCNF0_1M | int.shl(3, 24) | int.shl(2, 22) | int.shl(3, 29))
+    else
+        r.radio.mode_write(3)
+        r.radio.pcnf0_write(PCNF0_1M)
+
+// How long a packet that has begun can take to end, in microseconds: the longest the program
+// asked the radio to receive on the PHY in force, and a margin.
+fn packet_wait(var air: Nrf54Air) -> Int
+    ll_phy.air_us(air.phy, true, 2 + air.maxlen) + 24
+
+// The longest ramp-up in either mode, any PHY.
+fn ramp_for(fast: Bool) -> Int
+    if fast
+        return RX_RAMP_US - FAST_SAVING_US
+    RX_RAMP_US
+
+// The ramp-up of the transmitter on `phy` in the Legacy mode, microseconds from TXEN to the first bit, as the program counts them.
+fn tx_ramp_of(phy: Int, s8: Bool) -> Int
+    if phy == ll_phy.PHY_2M
+        return TX_RAMP_2M_US
+    if phy == ll_phy.PHY_CODED
+        if s8
+            return TX_RAMP_S8_US
+        return TX_RAMP_S2_US
+    TX_RAMP_US
+
+// The longest ramp-up on `phy`, transmitter or receiver, in the Legacy mode or the fast one.  The receiver's is the same on every PHY
+// (`RX_RAMP_US`); the transmitter's of the slowest coding is the figure the PHY is taken at.
+fn ramp_of(phy: Int, fast: Bool) -> Int
+    var slow = RX_RAMP_US
+    let tx = tx_ramp_of(phy, false)
+    let tx8 = tx_ramp_of(phy, true)
+    if tx > slow
+        slow = tx
+    if tx8 > slow
+        slow = tx8
+    if fast
+        return slow - FAST_SAVING_US
+    slow
+
+// The lag of the access address event of a received packet on LE 1M, in microseconds (`rx_stamp_us`).
+const RX_STAMP_1M_US = 12
+
+impl Radio[hw, mutate] for Nrf54Air
+    fn tx_lead_us(var self) -> Int [hw, mutate]
+        var lead = TX_RAMP_US
+        if self.phy == ll_phy.PHY_2M
+            lead = TX_RAMP_2M_US
+        else if self.phy == ll_phy.PHY_CODED
+            lead = TX_RAMP_S2_US
+            if self.s8
+                lead = TX_RAMP_S8_US
+        if self.fast
+            lead = lead - FAST_SAVING_US
+        lead
+
+    fn rx_lead_us(var self) -> Int [hw, mutate]
+        ramp_for(self.fast) + ll_radio.RX_MARGIN_US
+
+    // TIMING.RU selects the fast ramp-up on this chip, so the answer is true.
+    fn has_fast_ramp(var self) -> Bool [hw, mutate]
+        true
+
+    fn ramp_us(var self, phy: Int, fast: Bool) -> Int [hw, mutate]
+        ramp_of(phy, fast)
+
+    // The RADIO of the nRF54L modes Ble_1Mbit, Ble_2Mbit, Ble_LR125Kbit and Ble_LR500Kbit.
+    fn supports_phy(var self, phy: Int) -> Bool [hw, mutate]
+        phy >= ll_phy.PHY_1M and phy <= ll_phy.PHY_CODED
+
+    // What the program takes for an octet of a payload on this chip (see `OCTET_WORK_NS`).
+    fn octet_work_ns(var self) -> Int [hw, mutate]
+        OCTET_WORK_NS
+
+    fn config(var self, aa: Int, crc_init: Int, maxlen: Int) [hw, mutate]
+        let r = radio()
+        r.configure_1m(aa, crc_init, maxlen)
+        r.radio.timing_write(0)
+        r.radio.tifs_write(TIFS_REG_US)
+        self.fast = false
+        self.phy = ll_phy.PHY_1M
+        self.maxlen = maxlen
+
+    // RADIO.TIMING.RU: 1 is the fast ramp-up, 0 the legacy one.
+    fn ramp(var self, fast: Bool) [hw, mutate]
+        self.fast = fast
+        if fast
+            radio().radio.timing_write(1)
+        else
+            radio().radio.timing_write(0)
+
+    fn phy(var self, phy: Int, s8: Bool) [hw, mutate]
+        self.phy = phy
+        self.s8 = s8
+        write_phy(phy, s8)
+        radio().radio.tifs_write(tifs_reg_of(phy, s8, false))
+
+    fn channel(var self, ch: Int) [hw, mutate]
+        radio().set_channel(ch)
+
+    // PCNF1 as `configure_1m` writes it, with the whitening bit as asked.
+    fn whitening(var self, on: Bool) [hw, mutate]
+        var v = self.maxlen | int.shl(3, 16)
+        if on
+            v = v | int.shl(1, 25)
+        radio().radio.pcnf1_write(v)
+
+    fn power(var self, dbm: Int) -> Int [hw, mutate]
+        let level = snap_dbm(dbm)
+        radio().radio.txpower_write(power_reg(level))
+        level
+
+    // Constant latency on (erratum 20).
+    fn hold(var self) [hw, mutate]
+        radio().begin()
+
+    // Low-power latency again, once the radio is disabled.
+    fn release(var self) [hw, mutate]
+        radio().end()
+
+    fn packet(var self, buf: Int) [hw, mutate]
+        radio().set_packet(buf_addr(buf))
+
+    // READY starts the packet and PHYEND disables the radio; DISABLED starts the
+    // transmitter or the receiver, TIFS after; ADDRESS starts the RSSI sample.
+    fn arm(var self, next: Int, rssi: Bool) [hw, mutate]
+        var shorts = SHORT_READY_START | SHORT_PHYEND_DISABLE
+        if next == ll_radio.THEN_TX
+            shorts = shorts | SHORT_DISABLED_TXEN
+        if next == ll_radio.THEN_RX
+            shorts = shorts | SHORT_DISABLED_RXEN
+        if rssi
+            shorts = shorts | SHORT_ADDRESS_RSSISTART
+        radio().radio.shorts_write(shorts)
+
+    fn disarm(var self) [hw, mutate]
+        radio().radio.shorts_write(0)
+
+    fn start_tx(var self) [hw, mutate]
+        hw.compiler_fence()
+        radio().radio.tasks_txen_write(1)
+
+    fn start_rx(var self) [hw, mutate]
+        hw.compiler_fence()
+        radio().radio.tasks_rxen_write(1)
+
+    // No shortcut, the DISABLE task, and the wait.
+    fn halt(var self) [hw, mutate]
+        let r = radio()
+        r.radio.shorts_write(0)
+        r.radio.tasks_disable_write(1)
+        let _d = self.wait_disabled()
+        r.radio.shorts_write(0)
+
+    fn wait_disabled(var self) -> Bool [hw, mutate]
+        let r = radio()
+        for _ in 0..SPINS
+            if r.radio.state_read() == RADIO_DISABLED
+                return true
+        false
+
+    fn clear_all(var self) [hw, mutate]
+        let r = radio()
+        r.radio.events_address_write(0)
+        r.radio.events_end_write(0)
+        r.radio.events_phyend_write(0)
+        r.radio.events_disabled_write(0)
+        r.radio.events_crcok_write(0)
+        r.radio.events_crcerror_write(0)
+
+    fn clear_address(var self) [hw, mutate]
+        radio().radio.events_address_write(0)
+
+    fn clear_packet(var self) [hw, mutate]
+        let r = radio()
+        r.radio.events_address_write(0)
+        r.radio.events_end_write(0)
+        r.radio.events_phyend_write(0)
+        r.radio.events_crcok_write(0)
+        r.radio.events_crcerror_write(0)
+
+    fn clear_done(var self) [hw, mutate]
+        let r = radio()
+        r.radio.events_end_write(0)
+        r.radio.events_phyend_write(0)
+        r.radio.events_disabled_write(0)
+        r.radio.events_crcok_write(0)
+        r.radio.events_crcerror_write(0)
+
+    fn address_seen(var self) -> Bool [hw, mutate]
+        radio().radio.events_address_read() != 0
+
+    fn wait_address(var self, limit: Int) -> Bool [hw, mutate]
+        let r = radio()
+        for i in 0..SPINS
+            if r.radio.events_address_read() != 0
+                return true
+            if (i & 15) == 15 and now_ticks(var self) / 32 >= limit
+                return false
+        false
+
+    // The PHYEND of the packet on air, which a transmitter that is disabled before its last bit does not raise.  The wait is the longest
+    // packet the radio was asked for and a ramp-up (`packet_wait`, `RX_RAMP_US`: the wait may begin at the start of the transmitter), so
+    // a packet that stopped part way is known within a packet's time.
+    fn wait_phyend(var self) -> Bool [hw, mutate]
+        let r = radio()
+        let limit = now_ticks(var self) / 32 + packet_wait(var self) + RX_RAMP_US
+        for i in 0..SPINS
+            if r.radio.events_phyend_read() != 0
+                return true
+            if (i & 15) == 15 and now_ticks(var self) / 32 >= limit
+                return false
+        false
+
+    // Wait for the END of the packet being received and for its CRC verdict.
+    //
+    // A transmitter of LE Coded has its register set from the coding of the packet while it is on air (`tifs_for_packet`),
+    // before its last bit, which the register allows.
+    fn wait_rx(var self) -> Int [hw, mutate]
+        let r = radio()
+        let limit = now_ticks(var self) / 32 + packet_wait(var self)
+        var coded = self.phy == ll_phy.PHY_CODED
+        var ended = false
+        for i in 0..SPINS
+            if r.radio.events_end_read() != 0
+                ended = true
+                break
+            if coded and r.radio.events_address_read() != 0
+                tifs_for_packet(self.s8)
+                coded = false
+            if (i & 15) == 15 and now_ticks(var self) / 32 >= limit
+                return ll_radio.RX_TIMEOUT
+        if not ended
+            return ll_radio.RX_TIMEOUT
+        // The sample of the access address is read now: the turn to the transmitter that
+        // follows a packet by shortcut clears it.
+        self.rssi = r.radio.rssisample_read() & 0x7F
+        for _ in 0..CRC_SPINS
+            if r.radio.events_crcok_read() != 0 or r.radio.events_crcerror_read() != 0
+                break
+        if r.radio.events_crcok_read() != 0
+            ll_radio.RX_GOOD
+        else
+            ll_radio.RX_BAD
+
+    fn rssi_dbm(var self) -> Int [hw, mutate]
+        0 - self.rssi
+
+    fn address_mark(var self) -> Int [hw, mutate]
+        timer().value(CC_ADDRESS)
+
+    // The time, in microseconds, of the TIMER10 value `mark` that a DPPI capture
+    // stored not long ago.
+    fn mark_us(var self, mark: Int) -> Int [hw, mutate]
+        let now = now_ticks(var self)
+        let back = (now - mark) & 0xFFFFFFFF
+        (now - back) / 32
+
+    // Measured on the DK against the SoftDevice Controller on LE 1M (a response in a slot of its subevent, timed from the start of the PDU the stamp gives, came
+    // 12 to 13 microseconds late); not measured on the other PHYs.
+    fn rx_stamp_us(var self) -> Int [hw, mutate]
+        if self.phy == ll_phy.PHY_1M
+            return RX_STAMP_1M_US
+        0
+
+    fn turnaround_ns(var self) -> Int [hw, mutate]
+        let t = timer()
+        let ticks = (t.value(CC_ADDRESS) - t.value(CC_PHYEND)) & 0xFFFFFFFF
+        (ticks * 125) / 4 - self.tx_address_us(self.phy) * 1000
+
+    // The ADDRESS event of a packet this radio sends on LE Coded is raised `TX_ADDRESS_CODED_EARLY_US` before the receiver's.
+    fn tx_address_us(var self, phy: Int) -> Int [hw, mutate]
+        if phy == ll_phy.PHY_CODED
+            return ll_phy.aa_end_us(phy) - TX_ADDRESS_CODED_EARLY_US
+        ll_phy.aa_end_us(phy)
+
+    fn put(var self, buf: Int, var p: Pdu) [hw, mutate]
+        pdu_mem.put(buf_addr(buf), var p)
+
+    fn read(var self, buf: Int, var p: Pdu, from: Int, to: Int) [hw, mutate]
+        let at = buf_addr(buf)
+        for i in from..to
+            p.b[i] = hw.mem_read8(at + i) as u8
+
+    fn read_pdu(var self, buf: Int, var p: Pdu, n: Int) [hw, mutate]
+        pdu_mem.get(buf_addr(buf), var p, n)
+
+    fn octet(var self, buf: Int, at: Int) -> Int [hw, mutate]
+        hw.mem_read8(buf_addr(buf) + at)
+
+    fn set_octet(var self, buf: Int, at: Int, v: Int) [hw, mutate]
+        hw.mem_write8(buf_addr(buf) + at, v)

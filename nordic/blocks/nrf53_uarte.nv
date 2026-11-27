@@ -1,0 +1,63 @@
+// nrf53_uarte — the nRF5340's step before its UARTE is configured:
+// Nordic's workaround for anomaly 44.
+//
+// Anomaly 44 (nRF5340 Engineering A errata, and every revision since in
+// nrfx's nrf53_erratas.h): "UARTE: TASKS_RESUME impacts UARTE".  A
+// disabled UARTE whose STARTRX, STARTTX or RESUME task was triggered
+// keeps that state, and starts transmitting, with ERRORSRC bits set, as
+// soon as it is enabled again.  The UARTE driver triggers STARTRX after
+// it enables the UARTE, so a second `init` disables a UARTE whose
+// receiver is running, which is the erratum's condition.
+//
+// The workaround, from the erratum: before the UARTE is enabled, if its
+// internal TXENABLE register (0x568) reads 1, trigger STOPTX; if its
+// RXENABLE register (0x564) reads 1, enable the UARTE, trigger STOPRX,
+// wait until RXENABLE reads 0, clear ERRORSRC and disable it again.
+// nrfx's `apply_workaround_for_enable_anomaly` and embassy-nrf's
+// function of the same name run that sequence each time they configure
+// a UARTE on the nRF5340; both were read before this module was
+// written, and nothing was taken from them but the sequence the erratum
+// gives.  The two registers are named only on the erratum's page: the
+// SVD the instance check reads does not declare them, so they are
+// reached at the instance's base.  The nRF52 chips have neither the
+// registers nor the erratum, which is why this is a module of its own
+// that only the nRF53 runtime uses, called from its `serial_init`.
+//
+// The receiver can take up to four bytes after STOPRX; nrfx allows
+// 40 ms for them, the time at 1200 baud with parity and two stop bits.
+// The wait here is a count of reads: a read of a peripheral register
+// takes at least two cycles of the core's clock, so the bound is more
+// than 40 ms at 128 MHz.  The driver's slowest rate is 115200 baud, at
+// which four bytes take 350 µs.  When the bound runs out the sequence
+// goes on, as nrfx's does: the driver's `init` disables the UARTE next
+// whatever its receiver does.
+
+use nrf_uarte
+
+// The internal registers anomaly 44 names, and the stop tasks.
+let RXENABLE = 0x564
+let TXENABLE = 0x568
+let TASKS_STOPRX = 0x4
+let TASKS_STOPTX = 0xC
+
+// Reads of RXENABLE before the wait gives up: more than 40 ms.
+let STOPRX_SPINS = 3000000
+
+// Nordic's sequence for anomaly 44 on one UARTE, before it is
+// configured.
+@no_alloc
+pub fn nrf53_uarte_anomaly_44(u: NrfUarte) [hw]
+    let base = u.base
+    if hw.mmio_read(base + TXENABLE, 32) == 1
+        hw.mmio_write(base + TASKS_STOPTX, 32, 1)
+    if hw.mmio_read(base + RXENABLE, 32) == 1
+        u.enable_write(8)
+        hw.mmio_write(base + TASKS_STOPRX, 32, 1)
+        var spins = 0
+        while true
+            spins = spins + 1
+            if hw.mmio_read(base + RXENABLE, 32) == 0 or spins >= STOPRX_SPINS
+                break
+        // ERRORSRC's bits are cleared by writing them back.
+        u.errorsrc_write(u.errorsrc_read())
+        u.enable_write(0)

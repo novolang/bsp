@@ -1,0 +1,80 @@
+// mps2_gpio — the GPIO of the Arm MPS2 machines QEMU emulates, which the
+// machines do not have.
+//
+// The GPIO block of an MPS2 machine is a QEMU stub: writes are dropped
+// and reads answer 0, with no interrupt line.  So the pins are two words
+// in RAM, the output levels and the directions, a bit a pin, and a write
+// to a pin is traced to the debugger's console (`[gpio] high`, `[gpio]
+// low`, `[gpio] toggle`), where a logic analyser would see the pin on
+// silicon.  A pin number is taken modulo 32.  Nothing drives an input:
+// a pin with its pull-up reads 1, one with its pull-down reads 0, and
+// one with no pull keeps the last level written.
+//
+// The trace is semihosting's SYS_WRITEC (operation 3), a byte at a
+// time, which QEMU serves under `-semihosting`; a line is written with
+// interrupts masked, so it reaches the console whole.
+
+// The output levels and the directions.
+var gpio_out = 0
+var gpio_dir = 0
+
+// `trace` is 1 to trace each write to the debugger's console and 0 to
+// write the pin silently.
+pub @value
+struct Mps2Gpio
+    trace: Int
+
+// The bytes of `s` on the debugger's console, with interrupts masked so
+// that a task switch cannot put another task's bytes in the middle of
+// the line.
+@no_alloc
+fn console_write(s: Str)
+    let mask = hw.irq_disable()
+    for i in 0..str.len(s)
+        let c = str.byte_at_or(s, i, 0)
+        let _ = hw.semihost(3, addr_of(c))
+    hw.irq_restore(mask)
+
+// The pins have the methods of embedded-hal-nv's `GpioOut`, as their
+// own: they keep the levels in module state, which is `[mutate]`, and a
+// call through a trait-typed parameter is charged the effects of every
+// implementation in the program.  `hal.gpio` reaches them through the
+// board's `@hal(gpio)` function.
+impl Mps2Gpio
+    @no_alloc
+    fn note(self, s: Str) [hw]
+        if self.trace != 0
+            console_write(s)
+
+    // `dir` 1 is an output, 2 an input with its pull-up, 3 an input with
+    // its pull-down, and any other value an input with no pull.
+    @no_alloc
+    fn mode(self, pin: Int, dir: Int) [hw, mutate]
+        let bit = int.shl(1, pin & 31)
+        if dir == 1
+            gpio_dir = gpio_dir | bit
+        else
+            gpio_dir = gpio_dir & (~bit)
+        if dir == 2
+            gpio_out = gpio_out | bit
+        if dir == 3
+            gpio_out = gpio_out & (~bit)
+
+    @no_alloc
+    fn set(self, pin: Int, val: Int) [hw, mutate]
+        let bit = int.shl(1, pin & 31)
+        if val != 0
+            gpio_out = gpio_out | bit
+            self.note("[gpio] high\n")
+        else
+            gpio_out = gpio_out & (~bit)
+            self.note("[gpio] low\n")
+
+    @no_alloc
+    fn get(self, pin: Int) -> Int [mutate]
+        int.shr_logical(gpio_out, pin & 31) & 1
+
+    @no_alloc
+    fn toggle(self, pin: Int) [hw, mutate]
+        gpio_out = gpio_out ^ int.shl(1, pin & 31)
+        self.note("[gpio] toggle\n")

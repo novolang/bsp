@@ -1,0 +1,128 @@
+// radio_rx — the nRF54LM20 DK receives advertising-channel packets and
+// reports them.
+//
+// The probe listens on channels 37, 38 and 39 in turn, LISTEN_MS on
+// each, and keeps going.  It counts the packets whose CRC matched (`seen`),
+// the packets of those that carry the ASCII name MARK in their payload
+// (`marked`), and the packets whose CRC did not match (`bad`).  It prints
+// the first PRINT_MAX marked packets as one line each, `rx ch=<n>
+// pdu=<hex>`, the PDU being S0, LENGTH and the payload as the radio
+// stored them, and the three counts every REPORT_SWEEPS sweeps.
+//
+// tests/run.sh starts a host advertisement whose name is MARK and looks
+// for it in the lines.  The RX path is the same configuration as
+// radio_tx's: access address 0x8E89BED6, CRC seed 0x555555, whitening
+// seeded by the channel.
+
+use core.rt
+use nrf54_radio
+
+let LISTEN_MS = 300
+let REPORT_SWEEPS = 5
+let PRINT_MAX = 4
+
+// S0, LENGTH, then up to 37 bytes of payload.
+static RXBUF : [u8; 48]
+
+fn radio() -> Nrf54RadioBle
+    Nrf54RadioBle { radio: Nrf54Radio { base: 0x5008A000 } }
+
+let CLOCK_EVENTS_XOTUNED = 0x5010E110
+
+fn line(label: Str, v: Int) [hw]
+    hal.uart.write(label)
+    hal.uart.write(str.from_int(v))
+    hal.uart.write("\n")
+    hal.timer.delay_ms(10)
+
+fn hex_digit(d: Int) -> Int
+    if d < 10
+        return '0' + d
+    'a' + d - 10
+
+// Writes byte `b` as two hex digits.
+fn hex_byte(b: Int) [hw]
+    hal.uart.write_byte(hex_digit((b >> 4) & 15))
+    hal.uart.write_byte(hex_digit(b & 15))
+
+// Whether the packet in RXBUF carries the ASCII text "HOSTRX" in its
+// payload.
+fn marked() -> Bool [hw]
+    let n = hw.mem_read8(addr_of(RXBUF) + 1)
+    let base = addr_of(RXBUF)
+    for i in 8..40
+        if i + 6 > n + 2
+            break
+        if hw.mem_read8(base + i) == 'H' and hw.mem_read8(base + i + 1) == 'O' and hw.mem_read8(base + i + 2) == 'S' and hw.mem_read8(base + i + 3) == 'T' and hw.mem_read8(base + i + 4) == 'R' and hw.mem_read8(base + i + 5) == 'X'
+            return true
+    false
+
+// Listens on channel `ch` for up to `ms` milliseconds.  Answers 1 when a
+// packet arrived with a good CRC (the packet is then in RXBUF), 0 when
+// nothing arrived, and -1 when a packet arrived with a bad CRC.
+fn listen(ch: Int, ms: Int) -> Int [hw]
+    let r = radio()
+    r.set_channel(ch)
+    r.set_packet(addr_of(RXBUF))
+    r.begin()
+    r.receive()
+    let t0 = hal.timer.ticks_us()
+    while r.radio.events_end_read() == 0 and hal.timer.ticks_us() - t0 < ms * 1000
+        pass
+    let got = r.radio.events_end_read() != 0
+    if not got
+        r.radio.tasks_disable_write(1)
+    let _done = r.wait_disabled()
+    r.end()
+    if not got
+        return 0
+    if r.crc_ok()
+        return 1
+    -1
+
+fn print_packet(ch: Int) [hw]
+    let n = hw.mem_read8(addr_of(RXBUF) + 1) + 2
+    hal.uart.write("rx ch=")
+    hal.uart.write(str.from_int(ch))
+    hal.uart.write(" pdu=")
+    for i in 0..n
+        hex_byte(hw.mem_read8(addr_of(RXBUF) + i))
+    hal.uart.write("\n")
+    hal.timer.delay_ms(10)
+
+fn main() [hw, mutate]
+    bsp.board.init()
+    hal.uart.write("radio_rx start\n")
+    let r = radio()
+    hal.timer.delay_us(1)
+    // The 32 MHz crystal, PLL first (erratum 39), tuned for the radio.
+    hw.mmio_write(0x5010E110, 32, 0)
+    hw.mmio_write(0x5010E008, 32, 1)
+    hw.mmio_write(0x5010E000, 32, 1)
+    var spins = 0
+    while hw.mmio_read(CLOCK_EVENTS_XOTUNED, 32) == 0 and spins < 20000000
+        spins = spins + 1
+    line("xotuned=", hw.mmio_read(CLOCK_EVENTS_XOTUNED, 32))
+    r.configure_1m(ADV_ACCESS_ADDRESS, ADV_CRC_INIT, 37)
+    var seen = 0
+    var mark_seen = 0
+    var bad = 0
+    var printed = 0
+    var sweeps = 0
+    while true
+        for ch in 37..40
+            let rc = listen(ch, LISTEN_MS)
+            if rc > 0
+                seen = seen + 1
+                if marked()
+                    mark_seen = mark_seen + 1
+                    if printed < PRINT_MAX
+                        print_packet(ch)
+                        printed = printed + 1
+            else if rc < 0
+                bad = bad + 1
+        sweeps = sweeps + 1
+        if sweeps % REPORT_SWEEPS == 0
+            line("seen=", seen)
+            line("marked=", mark_seen)
+            line("bad=", bad)

@@ -1,0 +1,339 @@
+// orbit/bsp/nordic/nrf54/blocks/ccm_nrf54.nv — the `Cipher` of the nRF54L: AES-CCM on the CCM00
+// peripheral and a single AES block on ECB00.
+//
+// The Link Layer asks a `Cipher` (`orbit/noble-radio/src/ll_cipher.nv`) to seal and open
+// the Data Physical Channel PDUs.  The nRF54LM20A has no on-the-fly decryption
+// in CCM00, and the radio program does not need it: it keeps the PDU in flight
+// and the one behind it sealed in radio memory, and opens a received PDU after
+// the answer to it is on air.  So the peripheral is used memory to memory, with
+// the job lists the vendor's driver uses for it, in the BLE packet format:
+//
+//   input   ALEN (2 octets: 1), MLEN (2 octets: the payload), the additional
+//           data (the header octet) and the payload
+//   output  the same, the payload longer by the MIC when sealing, shorter when
+//           opening
+//
+// A job is two words: the pointer, and the length in the low 24 bits with the
+// attribute in the top 8 (ALEN 11, MLEN 12, ADATA 13, MDATA 14).  The PDU is
+// copied to the input buffer whole, header, length and payload, so that the
+// additional data is its first octet and the payload follows the length octet;
+// the output buffer takes the result the same way and the length octet is written
+// after the run.  ADATAMASK is 0xE3, which clears NESN, SN and MD in the additional
+// data (Section 2.2 of [Vol 6] Part E).  The key is four words, the least
+// significant octet of the session key in the first, and the nonce 13 octets in
+// reverse in four words, both as the Product Specification gives them.  Opening runs
+// in the FastDecryption mode and reads MACSTATUS.
+//
+// The peripheral is in the secure address space, as the application core runs in
+// the Secure state.  A call that the peripheral does not finish, or that it ends
+// with an error, is counted in `faults`: a PDU that could not be sealed is
+// replaced with an empty one, so that nothing clear goes on air, and the radio
+// program ends the connection.
+
+use ll_pdu
+use ll_cipher
+use pdu_mem
+use nrf54_chip
+let CCM00: Int = nrf54_chip.CCM00        // the chip package's base (nrf54_chip.nv)
+const TASKS_START = 0x000
+const TASKS_STOP = 0x004
+const EVENTS_END = 0x104
+const EVENTS_ERROR = 0x108
+const MACSTATUS = 0x400
+const ENABLE = 0x500
+const MODE = 0x504
+const KEY_VALUE = 0x510
+const NONCE_VALUE = 0x520
+const IN_PTR = 0x530
+const OUT_PTR = 0x538
+const ADATAMASK = 0x548
+
+let ECB00: Int = nrf54_chip.ECB00        // the chip package's base
+const ECB_TASKS_START = 0x000
+const ECB_TASKS_STOP = 0x004
+const ECB_EVENTS_END = 0x100
+const ECB_EVENTS_ERROR = 0x104
+const ECB_KEY_VALUE = 0x510
+const ECB_IN_PTR = 0x530
+const ECB_OUT_PTR = 0x538
+
+// The attributes of the jobs.
+const ATTR_ALEN = 11
+const ATTR_MLEN = 12
+const ATTR_ADATA = 13
+const ATTR_MDATA = 14
+const ECB_ATTRIBUTE = 7
+
+// MODE: Encryption (0) or FastDecryption (2), the BLE protocol (0), 1 Mbit and a
+// 4-octet MAC.
+const MODE_ENCRYPT = 0x01030000
+const MODE_DECRYPT = 0x01030002
+
+// The octets the peripheral works in, on a word boundary: the two job lists of
+// five jobs, the length words, and the PDU read (IN) and the PDU written (OUT), 264
+// octets each (the longest data PDU is 257 octets: the header, 251 octets of payload and the MIC).
+const JIN = 0
+const JOUT = 40
+const ALEN_IN = 80
+const MLEN_IN = 84
+const ALEN_OUT = 88
+const MLEN_OUT = 92
+const IN = 96
+const OUT = 360
+
+static CCM_MEM : [u8; 628]
+
+// What the operations took, in ticks of TIMER10 (32 MHz), for the status line: the
+// operation, the wait for the peripheral in it, and their count, for sealing and
+// opening.
+static CCM_STAT : [u8; 64]
+
+const TIMER10 = 0x50085000
+
+@no_alloc
+fn ticks() -> Int [hw]
+    hw.mem_write32(TIMER10 + 0x040 + 20, 1)
+    hw.mem_read32(TIMER10 + 0x540 + 20)
+
+@no_alloc
+fn stat_add(i: Int, v: Int) [hw, mutate]
+    let at = ((addr_of(CCM_STAT) + 3) & 0xFFFFFFFC) + 4 * i
+    hw.mem_write32(at, hw.mem_read32(at) + v)
+
+// The word `i` of the statistics: 0 seals, 1 sealing in all, 2 sealing waiting for
+// the peripheral, 3 opens, 4 opening in all, 5 opening waiting.
+@no_alloc
+fn stat(i: Int) -> Int [hw]
+    hw.mem_read32(((addr_of(CCM_STAT) + 3) & 0xFFFFFFFC) + 4 * i)
+
+// The bound on the wait for the peripheral to end.
+const WAIT_SPINS = 400000
+
+// `faults` counts the operations the peripheral did not finish or ended with an
+// error; `ops` counts the operations.
+@value
+struct Nrf54Cipher
+    ops: Int
+    faults: Int
+
+@no_alloc
+fn nrf54_cipher_new() -> Nrf54Cipher
+    Nrf54Cipher { ops: 0, faults: 0 }
+
+// The start of the memory the peripheral works in.
+@no_alloc
+fn base() -> Int
+    (addr_of(CCM_MEM) + 3) & 0xFFFFFFFC
+
+// Write the job at `at`.
+@no_alloc
+fn put_job(at: Int, ptr: Int, length: Int, attr: Int) [hw]
+    hw.mem_write32(at, ptr)
+    hw.mem_write32(at + 4, length | (attr << 24))
+
+// The end of a job list.
+@no_alloc
+fn put_end(at: Int) [hw]
+    hw.mem_write32(at, 0)
+    hw.mem_write32(at + 4, 0)
+
+// The octets of `v` reversed, as a 32-bit word.
+@no_alloc
+fn swap32(v: Int) -> Int
+    ((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | ((v >>> 24) & 0xFF)
+
+// The additional data mask of the PDU `dir` names: 0xE3 clears NESN, SN and MD of a data channel PDU, 0xA3
+// NESN, SN, CIE and NPI of a Connected Isochronous PDU (`ll_cipher.DIR_CIS`), 0xC3 the CSSN and CSTF of a Broadcast Isochronous PDU
+// (`ll_cipher.DIR_BIS`).
+@no_alloc
+fn adata_mask(dir: Int) -> Int
+    if (dir & 4) != 0
+        0xC3
+    else if (dir & 2) != 0
+        0xA3
+    else
+        0xE3
+
+// The key and the nonce of a PDU into the peripheral.  The key words hold the
+// session key from its least significant octet; the nonce is the 13 octets of
+// [Vol 6] Part E, Table 2.1 written backwards from the first octet of the
+// register file, padded with zeros.
+@no_alloc
+fn load_keys(var ek: EncKey, ctr: Int, dir: Int) [hw, mutate]
+    for w in 0..4
+        hw.mem_write32(CCM00 + KEY_VALUE + 4 * w, pdu_mem.key_word(var ek, w))
+    // N0..N3 hold the packetCounter, N4 its top bits and the direction, N5..N12
+    // the IV.  Register octet j holds N[12 - j].
+    let n4 = ((ctr >>> 32) & 0x7F) | ((dir & 1) << 7)
+    hw.mem_write32(CCM00 + NONCE_VALUE, swap32(pdu_mem.iv_word(var ek, 1)))
+    hw.mem_write32(CCM00 + NONCE_VALUE + 4, swap32(pdu_mem.iv_word(var ek, 0)))
+    hw.mem_write32(CCM00 + NONCE_VALUE + 8, n4 | (((ctr >>> 24) & 0xFF) << 8) | (((ctr >>> 16) & 0xFF) << 16) | (((ctr >>> 8) & 0xFF) << 24))
+    hw.mem_write32(CCM00 + NONCE_VALUE + 12, ctr & 0xFF)
+
+// Run the operation set up: start the peripheral and wait for the end; true when
+// it ended without an error.
+@no_alloc
+fn go() -> Bool [hw, mutate]
+    hw.mem_write32(CCM00 + EVENTS_END, 0)
+    hw.mem_write32(CCM00 + EVENTS_ERROR, 0)
+    hw.compiler_fence()
+    hw.mem_write32(CCM00 + TASKS_START, 1)
+    var ended = false
+    for _ in 0..WAIT_SPINS
+        if hw.mem_read32(CCM00 + EVENTS_END) != 0 or hw.mem_read32(CCM00 + EVENTS_ERROR) != 0
+            ended = true
+            break
+    hw.compiler_fence()
+    if not ended
+        hw.mem_write32(CCM00 + TASKS_STOP, 1)
+        return false
+    hw.mem_read32(CCM00 + EVENTS_ERROR) == 0
+
+// The jobs of one operation: the additional data (the first octet of the PDU) and
+// the payload of `n_in` octets read from the input buffer, and the same written to
+// the output buffer with `n_out` octets of payload.
+@no_alloc
+fn set_jobs(n_in: Int, n_out: Int) [hw]
+    let m = base()
+    hw.mem_write32(m + ALEN_IN, 1)
+    hw.mem_write32(m + MLEN_IN, n_in)
+    put_job(m + JIN, m + ALEN_IN, 2, ATTR_ALEN)
+    put_job(m + JIN + 8, m + MLEN_IN, 2, ATTR_MLEN)
+    put_job(m + JIN + 16, m + IN, 1, ATTR_ADATA)
+    put_job(m + JIN + 24, m + IN + 2, n_in, ATTR_MDATA)
+    put_end(m + JIN + 32)
+    put_job(m + JOUT, m + ALEN_OUT, 2, ATTR_ALEN)
+    put_job(m + JOUT + 8, m + MLEN_OUT, 2, ATTR_MLEN)
+    put_job(m + JOUT + 16, m + OUT, 1, ATTR_ADATA)
+    put_job(m + JOUT + 24, m + OUT + 2, n_out, ATTR_MDATA)
+    put_end(m + JOUT + 32)
+    hw.mem_write32(CCM00 + IN_PTR, m + JIN)
+    hw.mem_write32(CCM00 + OUT_PTR, m + JOUT)
+
+// Seal `p` (a payload of `n` octets) in the peripheral; true on success.
+@no_alloc
+fn seal_hw(var ek: EncKey, ctr: Int, dir: Int, var p: Pdu, n: Int) -> Bool [hw, mutate]
+    let m = base()
+    hw.mem_write32(CCM00 + ENABLE, 2)
+    hw.mem_write32(CCM00 + MODE, MODE_ENCRYPT)
+    hw.mem_write32(CCM00 + ADATAMASK, adata_mask(dir))
+    load_keys(var ek, ctr, dir)
+    pdu_mem.put(m + IN, var p)
+    set_jobs(n, n + 4)
+    let g0 = ticks()
+    let ok = go()
+    let g = (ticks() - g0) & 0xFFFFFFFF
+    stat_add(2, g)
+    hw.mem_write32(CCM00 + ENABLE, 0)
+    if not ok
+        return false
+    hw.mem_write8(m + OUT + 1, n + 4)
+    pdu_mem.get(m + OUT, var p, n + 6)
+    true
+
+// Open `p` (the PDU as it was on air, a payload of `n` octets and the MIC) in the
+// peripheral: 1 when it ended well and the MIC is right, 0 when the MIC is wrong,
+// -1 when the engine failed.
+@no_alloc
+fn open_hw(var ek: EncKey, ctr: Int, dir: Int, var p: Pdu, n: Int) -> Int [hw, mutate]
+    let m = base()
+    hw.mem_write32(CCM00 + ENABLE, 2)
+    hw.mem_write32(CCM00 + MODE, MODE_DECRYPT)
+    hw.mem_write32(CCM00 + ADATAMASK, adata_mask(dir))
+    load_keys(var ek, ctr, dir)
+    pdu_mem.put(m + IN, var p)
+    set_jobs(n + 4, n)
+    let g0 = ticks()
+    let ok = go()
+    let g = (ticks() - g0) & 0xFFFFFFFF
+    stat_add(5, g)
+    let mac = hw.mem_read32(CCM00 + MACSTATUS) & 1
+    hw.mem_write32(CCM00 + ENABLE, 0)
+    if not ok
+        return -1
+    if mac == 0
+        return 0
+    hw.mem_write8(m + OUT + 1, n)
+    pdu_mem.get(m + OUT, var p, n + 2)
+    1
+
+// One AES block on ECB00: the key and the block are the 16 octets most
+// significant first, the result replaces the block.
+@no_alloc
+fn ecb_hw(var key: Vec[u8; 16], var blk: Vec[u8; 16]) -> Bool [hw, mutate]
+    let m = base()
+    let plain = m + IN
+    let cipher = m + OUT
+    for i in 0..16
+        hw.mem_write8(plain + i, blk[i] as Int)
+    for w in 0..4
+        var word = 0
+        for k in 0..4
+            word = (word << 8) | (key[4 * w + k] as Int)
+        hw.mem_write32(ECB00 + ECB_KEY_VALUE + 4 * (3 - w), word)
+    put_job(m + JIN, plain, 16, ECB_ATTRIBUTE)
+    put_end(m + JIN + 8)
+    put_job(m + JOUT, cipher, 16, ECB_ATTRIBUTE)
+    put_end(m + JOUT + 8)
+    hw.mem_write32(ECB00 + ECB_IN_PTR, m + JIN)
+    hw.mem_write32(ECB00 + ECB_OUT_PTR, m + JOUT)
+    hw.mem_write32(ECB00 + ECB_EVENTS_END, 0)
+    hw.mem_write32(ECB00 + ECB_EVENTS_ERROR, 0)
+    hw.compiler_fence()
+    hw.mem_write32(ECB00 + ECB_TASKS_START, 1)
+    var ended = false
+    for _ in 0..WAIT_SPINS
+        if hw.mem_read32(ECB00 + ECB_EVENTS_ERROR) != 0
+            break
+        if hw.mem_read32(ECB00 + ECB_EVENTS_END) != 0
+            ended = true
+            break
+    hw.mem_write32(ECB00 + ECB_TASKS_STOP, 1)
+    hw.compiler_fence()
+    if not ended
+        return false
+    for i in 0..16
+        blk[i] = hw.mem_read8(cipher + i) as u8
+    true
+
+impl Cipher[hw, mutate] for Nrf54Cipher
+    fn seal(var self, var ek: EncKey, ctr: Int, dir: Int, var p: Pdu) [hw, mutate]
+        let n = p.b[1] as Int
+        if n == 0
+            return
+        self.ops = self.ops + 1
+        let t0 = ticks()
+        let sealed = seal_hw(var ek, ctr, dir, var p, n)
+        stat_add(0, 1)
+        stat_add(1, (ticks() - t0) & 0xFFFFFFFF)
+        if not sealed
+            self.faults = self.faults + 1
+            p.b[1] = 0
+            p.n = 2
+
+    fn open(var self, var ek: EncKey, ctr: Int, dir: Int, var p: Pdu) -> Bool [hw, mutate]
+        let m = p.b[1] as Int
+        if m == 0
+            return true
+        if m < 5
+            return false
+        self.ops = self.ops + 1
+        let t0 = ticks()
+        let r = open_hw(var ek, ctr, dir, var p, m - 4)
+        stat_add(3, 1)
+        stat_add(4, (ticks() - t0) & 0xFFFFFFFF)
+        if r < 0
+            self.faults = self.faults + 1
+            return false
+        r == 1
+
+    fn block(var self, var key: Vec[u8; 16], var blk: Vec[u8; 16]) -> Bool [hw, mutate]
+        self.ops = self.ops + 1
+        if ecb_hw(var key, var blk)
+            true
+        else
+            self.faults = self.faults + 1
+            false
+
+    fn faults(var self) -> Int [hw, mutate]
+        self.faults

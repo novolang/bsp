@@ -1,0 +1,56 @@
+[package]
+name        = "bsp-nrf52840-dk"
+version     = "0.1.0"
+# hand-edit description begin: what the board is
+description = "Board-support package for the Nordic nRF52840-DK (PCA10056): the chip's registers and interrupt lines imported from Nordic's SVD file, with the memory map, clock and pins written by hand; its GPIO, timer, UART and ADC are the nRF52 family's drivers in novo-lang."
+# hand-edit description end
+
+# The chip is the package named by `chip`, found in `chips/` beside this
+# directory: its peripherals, interrupt lines, memory map and hooks, and the
+# manifest keys that are the silicon's.  A key this table lacks is read from the
+# chip's [chip] table (docs/manifest.md).
+[board]
+bsp_contract  = 1
+chip          = "nrf52840"
+# The other names `--target=` accepts for this board.
+aliases       = ["nrf52", "nrf52840"]
+# The VID:PID of the DK's on-board J-Link, which the probe's firmware has
+# presented as 1015, as 1025 and, as "J-Link PLUS", as 0101.  With several
+# probes attached, `novo flash`, `logs` and `debug` use the one with any of
+# the VID:PIDs.
+probe         = ["1366:1015", "1366:1025", "1366:0101", "1366:1024"]
+# The reserved region of the flash, its first byte and its length: the
+# only bytes the block device (`hal.block`) may erase or write.  The top
+# 32 KB, eight 4 KB pages, above the program, which the build stops
+# below it: the memory map of the chip's whole flash is carved by this
+# key, so the board writes none.  The board carries no bootloader and no
+# other data in flash.
+block_region  = [0xF8000, 0x8000]
+# The flash chip beside the nRF52840 on its QSPI, the Macronix MX25R6435F
+# (8 MB): a `[flash]` table, the board's or a project's, may put the data
+# region on it with `data = { device = "mx25r6435f", start = ..., bytes =
+# ... }` (docs/manifest.md, The [flash] table).
+external_flash = "mx25r6435f"
+# The address the chip maps that part at, so the core reads it as it reads
+# its own flash (the QSPI's execute-in-place window, nRF52840 Product
+# Specification § 6.19); a table's `staged` range is read through it.
+external_window = 0x12000000
+
+# The flash's regions by role, each its first byte and its length
+# (docs/manifest.md, The [flash] table; docs/embedded/bootloader.md).
+# The 1 MB is 256 pages of 4 KB (nRF52840 product specification, NVMC).
+# An image built with `--role bootloader` runs from the first 64 KB; one
+# built with `--role application` runs from slot_a, after its image
+# header.  status, one page, holds the swap's progress record; slot_a
+# and slot_b are 115 pages each (460 KB), and swap, one page, is what the
+# swap moves each page through.  data is the block_region above, the top
+# 32 KB, which novofs mounts.  An image built without a role starts at
+# the flash's first byte and replaces the bootloader.
+[flash]
+bootloader  = [0x00000, 0x10000]
+status      = [0x10000, 0x1000]
+slot_a      = [0x11000, 0x73000]
+slot_b      = [0x84000, 0x73000]
+swap        = [0xF7000, 0x1000]
+data        = [0xF8000, 0x8000]
+signing     = "optional"

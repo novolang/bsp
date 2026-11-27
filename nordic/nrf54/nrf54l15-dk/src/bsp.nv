@@ -1,0 +1,44 @@
+// orbit/bsp/nordic/nrf54/nrf54l15-dk/src/bsp.nv
+//
+// The nrf54l15-dk board.  Its chip is the package `nrf54l15`, in `chips/`
+// beside this package's directory: the clock, the interrupt lines, the
+// peripherals and the hooks that drive them.  The build reads the chip's
+// src/chip.nv and this file as one board layer.  This file holds what is
+// around the chip: the pins of the `board` block.
+bsp Nrf54l15dk
+    chip          "nrf54l15"
+
+    // hand-edit board begin: the SVD does not describe the board's pins
+    // PCA10156 wiring (Nordic's Zephyr board files for the nRF54L15 DK).  The
+    // LEDs are active high; the buttons are active low with the chip's pull-up
+    // (the board files enable it, the DK has no external pull-up).  Pin
+    // numbers are 32 x port + n, as the PSEL registers take them (P2.09 is 73).
+    // The debug UART is VCOM0, UARTE20 on P1.04 to P1.07.
+    board
+        led1     73
+        led2     42
+        led3     71
+        led4     46
+        // 1 for a board whose LEDs light when the pin is low.  The Controller image reads it (controller/chip/status_leds.nv).
+        led_active_low 0
+        button1  45
+        button2  41
+        button3  40
+        button4  4
+        uart_txd 36
+        uart_rxd 37
+        uart_rts 38
+        uart_cts 39
+        // Channel Sounding's antenna elements: the DK has one trace antenna and no
+        // switch, so `cs_ants` is 1 and the four selects are never driven; a
+        // board with an antenna switch names the pins that select its elements.
+        // `cs_sync_2m` is whether the capability record offers CS_SYNC on LE 2M
+        // (the nRF54LM20 DK's value, 0, until this chip is measured:
+        // planning/NRF54L15-BRING-UP.md).
+        cs_ants    1
+        cs_sync_2m 0
+        cs_ant0    0
+        cs_ant1    0
+        cs_ant2    0
+        cs_ant3    0
+    // hand-edit board end

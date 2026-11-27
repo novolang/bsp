@@ -1,0 +1,41 @@
+[package]
+name        = "bsp-mps2-an386"
+version     = "0.1.0"
+# hand-edit description begin: what the board is
+description = "Board-support package for the Arm MPS2 AN386 machine as QEMU emulates it (Cortex-M4), the machine the embedded tests run on.  `--target=nrf52-qemu` names it.  The CMSDK peripherals are imported from Arm's SVD file; the interrupt lines measured on the machine, the memory map, clock and pins are written by hand."
+# hand-edit description end
+
+# `novo bsp import` wrote this manifest; the blocks between `hand-edit`
+# lines are kept when it is regenerated.  The architecture, the
+# interrupt lines and the linker script come from the `bsp Mps2an386`
+# declaration in src/bsp.nv.
+[bsp]
+# The vendor and family match this package's location in the BSP
+# catalogue, <vendor>/<family>/<board>/.
+vendor        = "arm"
+family        = "mps2"
+# No `chip`: there is no silicon for probe-rs to flash.
+# hand-edit sizes begin: the SVD does not give the memory sizes, the runtime budgets or the pins
+# The machine's family runtime: its start-up, SystemInit, C HAL and
+# vector table, in a directory of this vendor's tree rather than in the
+# toolchain (docs/embedded/runtime-contract.md).
+runtime       = "../runtime/an386"
+# The directory of the GPIO, clock and SPI drivers the board's
+# src/bsp.nv names for `hal.gpio`, `hal.timer` and `hal.spi`.
+blocks        = ["../../blocks"]
+# `nrf52-qemu` is the name the embedded tests and documents use.
+aliases       = ["nrf52-qemu"]
+# QEMU has no debug probe, so logs go through semihosting and no RTT
+# block is linked.
+log_transport = "semihost"
+# The command that runs the image; the build prints it with -kernel.
+emulator      = "qemu-system-arm -machine mps2-an386 -nographic -semihosting"
+# hand-edit sizes end
+# hand-edit dependencies begin: the packages the board's own modules use
+[dependencies]
+# The traits a program names with `use embedded_hal`.  Their bodies
+# forward to the `hal.*` hooks, which this board supplies, and the
+# package implements them for the board's handles; a device build adds
+# it when the program uses the module.
+embedded-hal-nv = ">= 0.2.1, < 0.5.0"
+# hand-edit dependencies end

@@ -1,0 +1,50 @@
+// orbit/bsp/nordic/nrf52/nrf52840-dk/src/bsp.nv
+//
+// The nrf52840-dk board.  Its chip is the package `nrf52840`, in `chips/`
+// beside this package's directory: the clock, the interrupt lines, the
+// peripherals and the hooks that drive them.  The build reads the chip's
+// src/chip.nv and this file as one board layer.  This file holds what is
+// around the chip: the pins of the `board` block.
+bsp Nrf52840dk
+    chip          "nrf52840"
+
+    // hand-edit board begin: the SVD does not describe the board's pins
+    // The board's pins (nRF52840-DK user guide, PCA10056): the four LEDs
+    // and buttons on port 0, and the UART0 pins routed to the J-Link
+    // virtual COM port.  `bsp.board.led1()` is a compile-time 13.
+    board
+        led1     13
+        led2     14
+        led3     15
+        led4     16
+        // 1 for a board whose LEDs light when the pin is low (PCA10056: the LEDs are active low).  The Controller image reads it (controller/chip/status_leds.nv).
+        led_active_low 1
+        button1  11
+        button2  12
+        button3  24
+        button4  25
+        uart_txd 6
+        uart_rxd 8
+        uart_rts 5
+        uart_cts 7
+        // The I2C bus of `hal.i2c`, TWIM0, on the Arduino header's SDA
+        // and SCL (P0.26 and P0.27), and the SPI bus of `hal.spi`, SPIM2,
+        // on the Arduino header's SCK, MISO and MOSI (P1.15, P1.14 and
+        // P1.13).  The two instances have identities of their own (TWIM0
+        // is 3 and SPIM2 is 35), so neither bus switches the other.  The
+        // DK has no I2C pull-ups, and `hal.i2c` switches the chip's on.
+        i2c_sda  26
+        i2c_scl  27
+        spi_sck  47
+        spi_miso 46
+        spi_mosi 45
+        // The QSPI of the MX25R6435F beside the chip (the DK's schematic,
+        // PCA10056): P0.19 SCK, P0.17 CSN and P0.20 to P0.23 for the data
+        // lines IO0 to IO3.
+        qspi_sck 19
+        qspi_csn 17
+        qspi_io0 20
+        qspi_io1 21
+        qspi_io2 22
+        qspi_io3 23
+    // hand-edit board end

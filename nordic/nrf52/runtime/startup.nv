@@ -1,0 +1,484 @@
+// startup.nv — the nRF52 family's runtime in Novo: the boot, SystemInit
+// and the hooks, for every nRF52 board.
+//
+// `@reset` marks the Reset_Handler.  The compiler emits the Cortex-M
+// boot sequence from it: copy .data from flash to RAM, zero .bss, call
+// SystemInit (the `@system_init` function below), then main.  The
+// compiler also emits Default_Handler, which waits with `wfe`, and a
+// weak alias of it for every handler the table names, so the family
+// has no startup.c: a strong handler (an `@isr`, the arch port's SVC
+// and PendSV and SysTick) takes its slot at link.
+//
+// The hooks are one impl of ChipRuntime: the console, over the UARTE
+// driver nrf_uarte in orbit/bsp/nordic/blocks/, and the clock sources.
+// A board reaches the driver through the directories its manifest names
+// under `[bsp] blocks`.  The board gives the runtime its UARTE, with
+// its pins, flow control and interrupt line, as the field of
+// `Nrf52Runtime`, which its src/bsp.nv builds in a `@chip_runtime`
+// function; the value is a constant, so each hook is, once inlined, the
+// driver's register accesses on the board's instance.  The board's GPIO,
+// clock and ADC are not the runtime's: the board names them for
+// `hal.gpio`, `hal.timer` and `hal.adc` with `@hal` functions, and the
+// ADC's driver is `Nrf52Adc` below, which runs the SAADC's anomaly 212
+// workaround before the family's driver.  The USB device and the block
+// device on the flash are drivers in novo-lang too, which a board names
+// for `hal.usb` and `hal.block`; the family runtime has no C.
+
+use nrf_uarte
+use nrf_saadc
+use nrf_rtc_sleep
+
+@reset
+fn reset_handler()
+    pass
+
+// The vector table.  Core slots map by name to the Arm layout (the
+// reserved slots stay empty); the interrupt slots are the `irq` lines of
+// the board being built, so a line the board does not declare is a
+// reserved slot.  Handler symbols (Reset_Handler from the @reset above,
+// the *_IRQHandler weak aliases the compiler emits, _estack from the
+// linker script) are resolved at link.
+vector_table cortex_m at 0x00000000
+    initial_stack_pointer _estack
+    reset                 Reset_Handler
+    nmi                   NMI_Handler
+    hard_fault            HardFault_Handler
+    mem_manage            MemManage_Handler
+    bus_fault             BusFault_Handler
+    usage_fault           UsageFault_Handler
+    svc                   SVC_Handler
+    debug_monitor         DebugMon_Handler
+    pendsv                PendSV_Handler
+    systick               SysTick_Handler
+    irqs from bsp.nrf52840
+
+// ── SystemInit ───────────────────────────────────────────────────────
+//
+// The errata workarounds of Nordic's SystemInit for the nRF52
+// (system_nrf52.c) that bear on the radio and on the system's
+// stability, the RAM bus priorities the radio needs, and the
+// floating-point unit's access.  No write depends on the chip's
+// revision: on a revision without the erratum each is a no-op or sets
+// the register's reset value, so every one is made on every chip.
+//
+// The two that the radio needs:
+//
+//   - erratum 31: the CLOCK's calibration values are not loaded from
+//     FICR at reset.  Without them the HFCLK's accuracy is off, so the
+//     radio transmits off its channel and receivers do not lock;
+//   - erratum 182: the radio's fixes for anomalies 102, 106 and 107
+//     take effect only when bit 10 of RADIO + 0x73C is set.  Without
+//     it, packets may be truncated or fail their CRC.
+//
+// And for the system: errata 12 (COMP), 16 (RAM on wake-up from idle),
+// 32 (the trace port), 36 (CLOCK registers), 37 (the radio's ECB), 66
+// (TEMP linearity), 108, 115 and 217 (RAM contents on wake-up) and 136
+// (RESETREAS).
+//
+// Before any of them, SystemInit reads why the chip reset from POWER's
+// RESETREAS (nRF52840 Product Specification v1.11, chapter POWER): bit 0
+// RESETPIN, bit 1 DOG (the watchdog), bit 2 SREQ (a soft reset, which a
+// debugger's reset is too), bit 3 LOCKUP and the wake-up sources from
+// bit 16; none set is a power-on or brown-out reset.  The bits stay set
+// until written with 1, so it clears every bit it read, and the next
+// reset reads only its own cause.  After a pin reset other bits may be
+// set beside RESETPIN (erratum 136), so RESETPIN is read first.
+//
+// The copies compute addresses from constants and from the counter of a
+// loop over a constant range, so the compiler knows each address's
+// bounds and emits no overflow check (which would call the runtime's
+// panic before the runtime exists), and no `@wrapping` is needed.
+@system_init
+fn system_init() [hw, mutate]
+    let reas = hw.mmio_read(POWER_RESETREAS, 32)
+    hw.mmio_write(POWER_RESETREAS, 32, reas)
+    nrf52_reset_reason = if (reas & 1) != 0 then 2 else if (reas & 2) != 0 then 3 else if (reas & 4) != 0 then 4 else if reas == 0 then 1 else 0
+
+    // Erratum 12: the COMP reference ladder's calibration, from FICR.
+    hw.mmio_write(0x40013540, 32, (hw.mmio_read(0x10000324, 32) & 0x00001F00) >> 8)
+
+    // Erratum 16: RAM may be corrupt on wake-up from CPU idle.
+    hw.mmio_write(0x4007C074, 32, 3131961357)
+
+    // Erratum 31: the CLOCK's calibration values, from FICR.
+    hw.mmio_write(0x4000053C, 32, (hw.mmio_read(0x10000244, 32) & 0x0000E000) >> 13)
+
+    // Erratum 32: a debug session enables the trace port; disable it
+    // (DEMCR's TRCENA, bit 24).
+    hw.mmio_write(0xE000EDFC, 32, hw.mmio_read(0xE000EDFC, 32) & (~(1 << 24)))
+
+    // Erratum 36: CLOCK registers are not reset when expected:
+    // EVENTS_DONE, EVENTS_CTTO and CTIV.
+    hw.mmio_write(0x40000110, 32, 0)
+    hw.mmio_write(0x40000114, 32, 0)
+    hw.mmio_write(0x40000538, 32, 0)
+
+    // Erratum 37: the radio's encryption engine is slow by default.
+    hw.mmio_write(0x400005A0, 32, 0x3)
+
+    // Erratum 66: the TEMP sensor's linearity calibration from FICR.
+    // FICR holds the seventeen words back to back (A0 to A5 at 0x404,
+    // B0 to B5 at 0x41C, T0 to T4 at 0x434); TEMP spreads them over
+    // three groups (A0 to A5 at 0x520, B0 to B5 at 0x540, T0 to T4 at
+    // 0x560).  Copied as one run of seventeen, they would land on the
+    // wrong registers and the sensor would read about 1 °C in a warm
+    // room.
+    for i in 0..6
+        hw.mmio_write(0x4000C520 + 4 * i, 32, hw.mmio_read(0x10000404 + 4 * i, 32))
+    for i in 0..6
+        hw.mmio_write(0x4000C540 + 4 * i, 32, hw.mmio_read(0x10000404 + 4 * (6 + i), 32))
+    for i in 0..5
+        hw.mmio_write(0x4000C560 + 4 * i, 32, hw.mmio_read(0x10000404 + 4 * (12 + i), 32))
+
+    // Errata 108, 115 and 217: RAM contents cannot be trusted on
+    // wake-up.
+    hw.mmio_write(0x40000EE4, 32, hw.mmio_read(0x10000258, 32) & 0x0000004F)
+
+    // Erratum 136, RESETREAS's other bits set beside RESETPIN after a
+    // pin reset, needs no write of its own: the read above cleared every
+    // bit.
+
+    // Erratum 182: the radio's fixes for anomalies 102, 106 and 107
+    // need bit 10 of RADIO + 0x73C.
+    hw.mmio_write(0x4000173C, 32, hw.mmio_read(0x4000173C, 32) | (1 << 10))
+
+    // The RAM bus priorities (AMLI RAMPRI, at 0x40000E00): the radio
+    // and the CCM highest, so the radio's DMA is not starved by the CPU
+    // or another peripheral during a packet, as Zephyr's
+    // hal_radio_ram_prio_setup() sets them.  Without them the radio can
+    // send corrupted or truncated PDUs that scanners reject.
+    hw.mmio_write(0x40000E00, 32, 0xFFFFFFFF)   // CPU0, lowest
+    hw.mmio_write(0x40000E04, 32, 0xFFFFFFFF)   // SPIS1, lowest
+    hw.mmio_write(0x40000E08, 32, 0x00000000)   // RADIO, highest
+    hw.mmio_write(0x40000E0C, 32, 0xFFFFFFFF)   // ECB, lowest
+    hw.mmio_write(0x40000E10, 32, 0x00000000)   // CCM, highest
+    hw.mmio_write(0x40000E14, 32, 0xFFFFFFFF)   // AAR, lowest
+    hw.mmio_write(0x40000E18, 32, 0xFFFFFFFF)   // SAADC, lowest
+
+    // The DC/DC converter, when the manifest's `[power] dcdc = true` says
+    // so.  DCDCEN enables the REG1 stage, the one a board supplied on VDD
+    // uses.  The nRF52840's REG0 stage works only when the chip runs from
+    // VDDH, which MAINREGSTATUS reads as 1; DCDCEN0 is written then.  The
+    // nRF52832 has neither register, so the chip is told apart by FICR's
+    // INFO.PART first.  The converter needs the inductor on the board
+    // (nRF52840 Product Specification, POWER).
+    // cov: skip — runs only in an image whose manifest says dcdc = true; the bench probes have no [power] table
+    if core.power.DCDC
+        hw.mmio_write(POWER_DCDCEN, 32, 1)
+        if hw.mmio_read(FICR_INFO_PART, 32) == 0x52840 and hw.mmio_read(POWER_MAINREGSTATUS, 32) == 1
+            hw.mmio_write(POWER_DCDCEN0, 32, 1)
+
+    // The instruction cache of the ICODE bus, NVMC's ICACHECNF.CACHEEN
+    // (0x4001E540), which is off after reset.  A fetch that misses it
+    // waits for the flash; the radio programs' work between two events is
+    // tens of microseconds shorter with it.  The NVMC clears the cache
+    // when a write or an erase is enabled, so the storage driver needs
+    // nothing of its own.
+    hw.mmio_write(0x4001E540, 32, 1)
+
+    // CPACR: CP10 and CP11, the Cortex-M4F's floating-point unit, full
+    // access, then the barriers.
+    hw.mmio_write(0xE000ED88, 32, hw.mmio_read(0xE000ED88, 32) | (3 << 20) | (3 << 22))
+    hw.dsb()
+    hw.isb()
+
+    // The board's clock, `hal.timer`, starts counting on its first
+    // reading; reading it here makes its count the time since reset,
+    // which `core.rt.tick_ms` promises, and starts it before any task
+    // could.
+    let _ = hal.timer.ticks_us()
+
+// ── The runtime ──────────────────────────────────────────────────────
+
+// What the board gives the runtime: the UARTE `--hci-uart=physical`
+// drives.
+pub @value
+struct Nrf52Runtime
+    serial: NrfSerial
+
+// The CLOCK block, at the same address on every nRF52.
+let CLOCK = 0x40000000
+
+// POWER's RESETREAS, and the reason SystemInit read from it: 0 other, 1
+// power-on, 2 the reset pin, 3 the watchdog, 4 software.
+let POWER_RESETREAS = 0x40000400
+
+// POWER's DCDCEN (REG1 stage), DCDCEN0 (REG0 stage, nRF52840 only) and
+// MAINREGSTATUS (0 supplied on VDD, 1 on VDDH, nRF52840 only), and FICR's
+// INFO.PART, 0x52840 on the nRF52840.
+let POWER_DCDCEN = 0x40000578
+let POWER_DCDCEN0 = 0x40000580
+let POWER_MAINREGSTATUS = 0x40000640
+let FICR_INFO_PART = 0x10000100
+var nrf52_reset_reason = 0
+
+// `hal.adc`'s driver on an nRF52: the family's SAADC driver with the
+// workaround before its first conversion.  Inputs 0 to 7 are AIN0 to
+// AIN7 and 8 is the chip's supply.
+pub @value
+struct Nrf52Adc
+    adc: NrfAdc
+
+impl Nrf52Adc
+    @no_alloc
+    fn read_raw(self, ch: Int) -> Int [hw]
+        started_adc(self.adc).read_raw(ch)
+
+    @no_alloc
+    fn read_mv(self, ch: Int) -> Int [hw]
+        started_adc(self.adc).read_mv(ch)
+
+// The SAADC, with the workaround of anomaly 212 (nRF52840 revision 2,
+// nRF52832 revision 1) run while the driver has not yet configured it.
+// The converter stops generating events after a switch from scan mode
+// to a single channel with burst on, or with less than 10 µs of
+// acquisition.  The driver uses one channel, no burst and 10 µs, so the
+// switch never happens under it, but the converter may still hold a
+// scan configuration from code that ran before the program.  So, once,
+// before the driver configures anything, the three internal registers
+// at 0x640, 0x644 and 0x648 are saved, the block is powered off and on
+// through 0xFFC, and the three are restored; the read of 0xFFC between
+// the two writes is the errata's.  The power cycle resets every other
+// register, which the driver's `start` then writes.  It runs at the
+// first read whatever the input, so a first read of an input the driver
+// refuses runs it too, and the next read runs it again.
+@no_alloc
+fn started_adc(adc: NrfAdc) -> NrfAdc
+    if not adc.started()
+        let base = adc.saadc.base
+        let r640 = hw.mmio_read(base + 0x640, 32)
+        let r644 = hw.mmio_read(base + 0x644, 32)
+        let r648 = hw.mmio_read(base + 0x648, 32)
+        hw.mmio_write(base + 0xFFC, 32, 0)
+        let _ = hw.mmio_read(base + 0xFFC, 32)
+        hw.mmio_write(base + 0xFFC, 32, 1)
+        hw.mmio_write(base + 0x640, 32, r640)
+        hw.mmio_write(base + 0x644, 32, r644)
+        hw.mmio_write(base + 0x648, 32, r648)
+    adc
+
+// ── The idle task's timer: RTC2 ──────────────────────────────────────
+//
+// The scheduler's tick is SysTick, and the core's clock, which SysTick
+// counts, stops while the core sleeps in `wfi` unless a debugger is
+// attached (nRF52840 Product Specification v1.11, CPU, SysTick).  So the
+// deadline of a `sleep_ms` that the idle task waits for is kept by RTC2,
+// which counts the 32.768 kHz clock: the arch port calls these two
+// functions when this runtime's runtime.toml says `idle_timer = "chip"`
+// (docs/embedded/runtime-contract.md, item 6), and RTC2's interrupt, which
+// the third function serves, runs the scheduler.  RTC2 is on both the
+// nRF52832 and the nRF52840, at 0x40024000 on line 36.  The driver and
+// the reasons are nrf_rtc_sleep.nv's.
+@no_alloc
+fn idle_rtc() -> NrfRtcSleep
+    NrfRtcSleep { base: 0x40024000, clock: CLOCK, irq: 36 }
+
+@export("novo_chip_idle_start")
+@no_alloc
+fn nrf52_idle_start(us: u32) -> u32 [hw, mutate]
+    idle_rtc().start(us as Int) as u32
+
+@export("novo_chip_idle_stop")
+@no_alloc
+fn nrf52_idle_stop() -> u32 [hw]
+    idle_rtc().stop() as u32
+
+@isr(RTC2)
+fn nrf52_idle_interrupt() [hw]
+    idle_rtc().on_interrupt()
+
+// ── The high-frequency clock at idle: the `[power]` table ────────────────
+//
+// With `release_hfxo_at_idle = true` in the manifest's `[power]` table the
+// build passes -DNOVO_POWER_IDLE, and the arch port calls the two
+// functions below around each window RTC2 holds
+// (docs/embedded/runtime-contract.md, item 6; docs/stdlib/power.md).  A
+// build without the table never calls them and the linker drops them.
+//
+// The depth is `core.power.depth_for`'s: L2 when no hold names a
+// high-frequency clock and the window reaches the break-even.  The nRF52
+// has one state with the core off, System ON, so L2 is L1 plus the
+// released crystal.  The stop is TASKS_HFCLKSTOP, which stops the crystal
+// when nothing requests it: the radio, USBD and a started UARTE request it
+// themselves, so what a peripheral in use needs stays.  It releases the
+// crystal only when HFCLKSTAT says the crystal is the running source; a
+// clock that the hardware starts and stops by request needs nothing from
+// software.  The internal oscillator is the hardware's, and the core on it
+// is ICPU4's row.
+//
+// The break-even is the window below which stopping the crystal costs more
+// charge than it saves: the charge of one start (the start time times the
+// start current) over the current the stopped crystal saves.  The
+// nRF52840 data sheet's TIMER rows give the saving, 646 uA on the crystal
+// against 418 uA on the internal oscillator, 228 uA (power.toml,
+// hfxo_over_hfint, computed); the crystal starts in about 360 us from cold
+// (the figure of `clock_hf_start` below); the start current is an
+// assumption of 1 mA, not in any source read, so a start costs 0.36 uC and
+// the break-even is 0.36 uC over 228 uA, 1.58 ms, rounded up to 1,600 us.
+// Class: computed from data sheet figures and an assumption, not verified
+// on the chip; windows measured on the kit replace it.
+let HFXO_BREAKEVEN_US = 1600
+
+// HFCLKSTAT: bit 0 is the source (1 the crystal), bit 16 says it runs.
+let CLOCK_HFCLKSTAT = 0x40C
+let HFCLKSTAT_XTAL_RUNNING = 0x10001
+
+// Reads of HFCLKSTARTED a wake waits for the crystal.  It settles in under
+// a millisecond, so reaching the bound means the crystal is not there, and
+// the wake goes on without it.
+let XO_WAKE_SPINS = 200000
+
+// Withdraws the software's request of the crystal.
+@no_alloc
+// cov: skip — runs only in an image whose manifest says `release_hfxo_at_idle = true`, or from the `clock_hf_stop` hook, which nothing calls yet
+fn nrf52_hf_stop() [hw]
+    hw.mmio_write(CLOCK + 0x004, 32, 1)    // TASKS_HFCLKSTOP
+
+// A window of `us` microseconds is held by RTC2: stop the crystal when
+// nothing holds it, the window is longer than the break-even and the
+// crystal runs.  Answers 1 for a stop, which `novo_chip_idle_leave` undoes,
+// and 0 for none.
+@export("novo_chip_idle_enter")
+@no_alloc
+// cov: skip — runs only in an image whose manifest says `release_hfxo_at_idle = true`, which the logger of examples/embedded/power_logger is
+fn nrf52_idle_enter(us: u32) -> u32 [hw]
+    if core.power.depth_for(us as Int, HFXO_BREAKEVEN_US) == core.power.L2
+        if (hw.mmio_read(CLOCK + CLOCK_HFCLKSTAT, 32) & HFCLKSTAT_XTAL_RUNNING) == HFCLKSTAT_XTAL_RUNNING
+            nrf52_hf_stop()
+            return 1
+    0
+
+// The window ended: start the crystal the enter stopped and wait for it,
+// at most XO_WAKE_SPINS reads.
+@export("novo_chip_idle_leave")
+@no_alloc
+// cov: skip — runs only after an idle window that stopped the crystal, in an image whose manifest says `release_hfxo_at_idle = true`
+fn nrf52_idle_leave(level: u32) [hw]
+    if level != 0
+        hw.mmio_write(CLOCK + 0x100, 32, 0)    // EVENTS_HFCLKSTARTED
+        hw.mmio_write(CLOCK + 0x000, 32, 1)    // TASKS_HFCLKSTART
+        var spins = 0
+        while hw.mmio_read(CLOCK + 0x100, 32) == 0 and spins < XO_WAKE_SPINS
+            spins = spins + 1
+
+// The low-frequency source `clock_lf_start` selects: the crystal until
+// `clock_lf_select` names another.
+var nrf52_lf_src = 1
+
+// CLOCK's LFCLKSRC takes 0 for the RC oscillator, 1 for the crystal and 2
+// for the synthesised clock (nRF52840 Product Specification, CLOCK).
+let LFCLK_SRC_SYNT = 2
+
+// LFCLKSTAT's STATE, bit 16, and LFCLKRUN's bit 0: the clock runs or its
+// start task has run, and its source can no longer change.
+let LFCLKRUN_OFF = 0x414
+let LFCLKSTAT_OFF = 0x418
+let LFCLKSTAT_STATE = 0x10000
+
+// Selects the source `clock_lf_start` starts: 0 the RC oscillator, 1 the
+// crystal, 2 the synthesised clock.  Answers 1, or 0 for a number the
+// register does not have and for a clock already started, whose source
+// cannot change.
+@no_alloc
+// cov: skip — runs only from the `clock_lf_select` hook, which nothing calls yet
+fn nrf52_lf_select(src: Int) -> Int [hw, mutate]
+    if src < 0 or src > LFCLK_SRC_SYNT
+        return 0
+    if (hw.mmio_read(CLOCK + LFCLKSTAT_OFF, 32) & LFCLKSTAT_STATE) != 0
+        return 0
+    if (hw.mmio_read(CLOCK + LFCLKRUN_OFF, 32) & 1) != 0
+        return 0
+    nrf52_lf_src = src
+    1
+
+impl ChipRuntime for Nrf52Runtime
+    // ── The physical serial port: UARTE0 ─────────────────────────────
+    //
+    // `--hci-uart=physical` passes the UART hooks the console that
+    // drives these; the log stays on its transport.
+    fn serial_init(self, baud: Int) [hw, mutate]
+        self.serial.init(baud)
+
+    fn serial_write_byte(self, b: Int) [hw, mutate]
+        self.serial.write_byte(b)
+
+    fn serial_try_write_byte(self, b: Int) -> Int [hw, mutate]
+        self.serial.try_write_byte(b)
+
+    fn serial_try_write_buf(self, at: Int, n: Int) -> Int [hw, mutate]
+        self.serial.try_write_buf(at, n)
+
+    fn serial_read_byte(self) -> Int [hw, mutate]
+        self.serial.read_byte()
+
+    fn serial_try_read_byte(self) -> Int [hw, mutate]
+        match self.serial.try_read_byte()
+            Some(b) => b
+            None => -1
+
+    fn serial_rx_arm(self, f: Future) -> Int [hw, mutate]
+        self.serial.read_arm(f)
+
+    fn serial_rx_disarm(self) -> Bool [hw, mutate]
+        self.serial.read_disarm()
+
+    fn serial_rx_irq_count(self) -> Int [hw, mutate]
+        self.serial.read_irqs()
+
+    fn serial_write_dma(self, data: Bytes, f: Future) -> Int [hw, mutate]
+        self.serial.write_arm(data, f)
+
+    // UARTE0's interrupt completes a receive `serial_rx_arm` armed and a
+    // transmit `serial_write_dma` started.  Its line is the one it
+    // shares with the legacy UART, `UARTE0_UART0`, which the boards
+    // alias `UARTE0`.  The build emits this handler only when it drives
+    // the UARTE (`--hci-uart=physical`).
+    @isr(UARTE0)
+    fn serial_interrupt(self) [hw, mutate]
+        self.serial.on_interrupt()
+
+    // ── The clock sources ────────────────────────────────────────────
+    //
+    // On reset the HFCLK runs from an internal RC oscillator with an
+    // error of about 5%, far outside what the radio can hold a channel
+    // on, so anything that transmits first starts the 32 MHz crystal
+    // (HFXO), which settles in about 360 µs from cold.  The LFCLK is
+    // what RTC0 counts, so a sleep on the RTC never wakes without it.
+    // Each start is the start task and returns at once, and is
+    // idempotent: the USB device's bring-up (nrf_usbd.nv) may have
+    // started the crystal already.  `*_started` reports the clock's
+    // event, so the caller decides how to spend the wait.
+    fn clock_hf_start(self) [hw, mutate]
+        hw.mmio_write(CLOCK + 0x100, 32, 0)    // EVENTS_HFCLKSTARTED
+        hw.mmio_write(CLOCK + 0x000, 32, 1)    // TASKS_HFCLKSTART
+
+    // The stop withdraws the software's request of the crystal (see
+    // nrf52_hf_stop); the hardware keeps what a running peripheral asks
+    // for.  Answers 1.
+    // cov: skip — no program calls the hook yet
+    fn clock_hf_stop(self) -> Int [hw, mutate]
+        nrf52_hf_stop()
+        1
+
+    fn clock_hf_started(self) -> Int [hw, mutate]
+        if hw.mmio_read(CLOCK + 0x100, 32) != 0 then 1 else 0
+
+    // The 32.768 kHz crystal (LFCLKSRC 1) unless `clock_lf_select` named
+    // another source: every Nordic DK carries the crystal, and its
+    // tolerance is what a radio protocol wants; the internal RC oscillator
+    // would also run, at about 250 ppm.
+    fn clock_lf_start(self) [hw, mutate]
+        hw.mmio_write(CLOCK + 0x104, 32, 0)    // EVENTS_LFCLKSTARTED
+        hw.mmio_write(CLOCK + 0x518, 32, nrf52_lf_src)    // LFCLKSRC
+        hw.mmio_write(CLOCK + 0x008, 32, 1)    // TASKS_LFCLKSTART
+
+    // cov: skip — no program calls the hook yet
+    fn clock_lf_select(self, src: Int) -> Int [hw, mutate]
+        nrf52_lf_select(src)
+
+    fn clock_lf_started(self) -> Int [hw, mutate]
+        if hw.mmio_read(CLOCK + 0x104, 32) != 0 then 1 else 0
+
+    // ── Why the chip reset ───────────────────────────────────────────
+    fn reset_reason(self) -> Int [hw, mutate]
+        nrf52_reset_reason

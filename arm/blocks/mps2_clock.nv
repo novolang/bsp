@@ -1,0 +1,161 @@
+// mps2_clock — the clock, the delays and a deadline of the Arm MPS2
+// machines QEMU emulates: the FPGAIO block's free-running counters, and
+// a one-shot on CMSDK APB TIMER1.
+//
+// The FPGAIO block has two counters that QEMU derives from the
+// machine's virtual clock, so both advance while the core waits in
+// `wfi`, while SysTick is stopped and while a loop spins.  COUNTER (at
+// +0x18) counts the board clock in 32 bits and wraps every 172 s at
+// 25 MHz; CLK100HZ (at +0x14) counts 10 ms periods and does not wrap
+// in any run.  Neither is a clock alone.  The microseconds since the
+// machine started are the multiple of COUNTER's period nearest the
+// coarse reading plus the fine reading, which needs the coarse clock
+// within half a period of the truth, as one accurate to 10 ms is.  The
+// reconstruction keeps no state, and it is monotonic, since the multiple
+// advances only when the fine counter wraps.
+//
+// The delays spin on that clock rather than on a counted loop: under an
+// emulator a core cycle is not a unit of time, since QEMU runs the
+// guest as fast as the host allows while the board clock keeps the
+// board's rate.
+//
+// The deadline is CMSDK TIMER1 counting down at the board clock from
+// RELOAD, a 32-bit register, so a longer deadline is cut to its range.
+// TIMER0 is left to programs, which measure with it.  One deadline is
+// outstanding at a time, as the timer is one; its interrupt completes
+// it through `on_interrupt`, which the board's `@isr(TIMER1)` calls.
+
+use core.rt
+
+// The deadline TIMER1's interrupt completes: armed or not, the caller's
+// Future, and the interrupts taken.
+var t1_armed = false
+var t1_target: ?Future = None
+var t1_irqs = 0
+
+// CMSDK timer registers and bits.
+let T_CTRL = 0x00
+let T_RELOAD = 0x08
+let T_INTCLEAR = 0x0C
+let T_ENABLE = 1
+let T_IRQ_EN = 8
+
+// Where the machine puts the two blocks, TIMER1's interrupt line, and
+// the board clock in ticks per microsecond (25 on the AN386, 20 on the
+// AN505).
+pub @value
+struct Mps2Clock
+    fpgaio: Int
+    timer: Int
+    timer_irq: Int
+    ticks_per_us: Int
+
+// The clock's operations carry the names of embedded-hal-nv's `Timer`
+// and `AsyncDeadline`, as its own methods: the deadline keeps the armed
+// Future in module state, which is `[mutate]`, and a call through a
+// trait-typed parameter is charged the effects of every implementation
+// in the program.  `hal.timer` reaches them through the board's
+// `@hal(timer)` function.
+impl Mps2Clock
+    @no_alloc
+    fn timer_set(self, off: Int, v: Int) [hw]
+        hw.mmio_write(self.timer + off, 32, v)
+
+    // The interrupt line at the lowest priority, so the handler runs
+    // under the scheduler's critical sections, its pending bit cleared,
+    // and enabled.
+    @no_alloc
+    fn nvic_enable(self) [hw]
+        let irq = self.timer_irq
+        hw.mmio_write(0xE000E400 + irq, 8, 0xFF)
+        hw.mmio_write(0xE000E280 + (irq / 32) * 4, 32, int.shl(1, irq & 31))
+        hw.mmio_write(0xE000E100 + (irq / 32) * 4, 32, int.shl(1, irq & 31))
+
+    // Microseconds since the machine started.  The quotient truncates
+    // towards zero, so a coarse reading below the fine one's half period
+    // gives period 0.
+    @no_alloc
+    fn board_us(self) -> Int [hw]
+        let fine = hw.mmio_read(self.fpgaio + 0x18, 32)
+        let coarse = hw.mmio_read(self.fpgaio + 0x14, 32)
+        let wrap_us = 0x100000000 / self.ticks_per_us
+        let fine_us = fine / self.ticks_per_us
+        let periods = (coarse * 10000 + wrap_us / 2 - fine_us) / wrap_us
+        periods * wrap_us + fine_us
+
+    @no_alloc
+    fn delay_us(self, us: Int) [hw]
+        let deadline = self.board_us() + us
+        while self.board_us() < deadline
+            pass
+
+    @no_alloc
+    fn delay_ms(self, ms: Int) [hw]
+        self.delay_us(ms * 1000)
+
+    @no_alloc
+    fn ticks_ms(self) -> Int [hw]
+        self.board_us() / 1000
+
+    @no_alloc
+    fn ticks_us(self) -> Int [hw]
+        self.board_us()
+
+    // Resolves `f` with 0 from TIMER1's interrupt `us` microseconds on,
+    // and answers 0.  A deadline already past is resolved at once.  A
+    // second arm while one is outstanding is refused: its Future is
+    // resolved with -1 and -1 is answered.  RELOAD is written before
+    // CTRL: QEMU's timer raises no interrupt when VALUE is written
+    // before it is enabled.
+    @no_alloc
+    fn after_us_arm(self, us: Int, f: Future) -> Int [hw, mutate]
+        if t1_armed
+            core.rt.future_set(f, -1)
+            return -1
+        if us <= 0
+            core.rt.future_set(f, 0)
+            return 0
+        var ticks = us * self.ticks_per_us
+        if ticks > 0xFFFFFFFE
+            ticks = 0xFFFFFFFE
+        self.nvic_enable()
+        t1_target = Some(f)
+        t1_armed = true
+        self.timer_set(T_RELOAD, ticks)
+        self.timer_set(T_INTCLEAR, 1)
+        self.timer_set(T_CTRL, T_ENABLE | T_IRQ_EN)
+        0
+
+    // With interrupts masked, so the handler cannot run between the
+    // test and the release: true when a deadline was still outstanding.
+    // An expiry already latched at the NVIC is cleared too, so the
+    // interrupt count stays the count of deadlines that fired.
+    @no_alloc
+    fn deadline_disarm(self) -> Bool [hw, mutate]
+        let mask = hw.irq_disable()
+        let was = t1_armed
+        if was
+            t1_armed = false
+            t1_target = None
+            self.timer_set(T_CTRL, 0)
+            self.timer_set(T_INTCLEAR, 1)
+            hw.mmio_write(0xE000E280 + (self.timer_irq / 32) * 4, 32,
+                          int.shl(1, self.timer_irq & 31))
+        hw.irq_restore(mask)
+        was
+
+    @no_alloc
+    fn deadline_irqs(self) -> Int [mutate]
+        t1_irqs
+
+    // TIMER1's interrupt: one shot, so the timer stops, and an armed
+    // deadline resolves its Future with 0.
+    @no_alloc
+    fn on_interrupt(self) [hw, mutate]
+        self.timer_set(T_INTCLEAR, 1)
+        self.timer_set(T_CTRL, 0)
+        t1_irqs = t1_irqs + 1
+        let Some(f) = t1_target else return
+        t1_armed = false
+        t1_target = None
+        core.rt.future_set(f, 0)

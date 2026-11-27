@@ -1,0 +1,348 @@
+// nrf54_spim — the SPIM, the SPI controller with EasyDMA of Nordic's
+// nRF54L chips, as a polled SPI controller: one byte each way, and a
+// write or a read of any length.
+//
+// The nRF54L SPIM is the nRF52's with its EasyDMA registers moved into
+// two sub-blocks, DMA.RX and DMA.TX, and a divisor in place of the
+// FREQUENCY enumeration (nRF54LM20A Product Specification, SPIM): the
+// START task is at 0x000, the end of both buffers is EVENTS_END at 0x108,
+// the pointers and counts are at 0x704 and 0x73C, the pin selects at
+// 0x600, and the bit clock is the instance's core clock divided by the
+// even number in PRESCALER (0x52C).  A transaction is a RAM address and
+// a byte count for each direction and the START task; the controller
+// clocks out the TX bytes while it clocks in the RX bytes, stops by
+// itself when both counts are done and raises END.  When the RX count
+// is larger than the TX count the controller sends the ORC register's
+// byte for the rest, and when it is smaller the surplus received bytes
+// are dropped, so a read sends 0xFF with no transmit buffer, a write
+// receives nothing, and `transfer` is one byte each way.  The driver
+// never triggers the STOP task, so the STOPPED event is not waited for.
+//
+// EasyDMA reads and writes RAM only, in its direct mode (DMA.RX.LIST and
+// DMA.TX.LIST at 0, which `init` writes): PTR is the buffer and MAXCNT
+// its length.  The list modes, which let PTR name an array of buffer
+// descriptors the channel walks, are NOT IMPLEMENTED.  A list of bytes on
+// a device keeps each element in a slot of its own, so the driver copies
+// the bytes of a write into one static buffer of 255 bytes and the bytes
+// of a read out of another, and hands EasyDMA their addresses.  255 is
+// the length the nRF52 family's SPIM moves at most, kept here so a driver
+// written for one board runs on the other; a write or a read of more, up
+// to a megabyte, goes out as transactions of 255 and a last of the rest,
+// with chip select, which the caller drives through a GPIO pin as
+// `hal.spi` has it, held across them.  A compiler fence stands between
+// each buffer access and the task or event that hands the buffer to
+// EasyDMA or back; the core does not cache RAM, so nothing more is
+// needed.
+//
+// The transaction is polled and the SPIM's interrupt is never enabled.  A
+// serial instance of the nRF54L is a SPIM, a SPIS, a TWIM, a TWIS or a
+// UARTE, whichever its ENABLE register holds (7 for a SPIM, 6 for a TWIM),
+// and one interrupt line serves them all (SPIM21's is SERIAL21): a bus
+// instance is SPI or I2C and not both, so a board names a different
+// instance for `hal.i2c`, and `started` below treats an ENABLE that is not
+// 7 as a bus nobody has started as SPI.  The instances 20 to 24 use pins
+// of ports 1 and 3 and run from a 16 MHz core clock (divisors 2 to 126,
+// so 8 MHz at most), instance 30 uses port 0, and instance 00 uses the
+// dedicated pins of port 2 and runs from 128 MHz (divisors 4 to 126); a
+// serial peripheral takes all its pins from one port, and the clock pin
+// (SCK) is to be one of the pins the pin assignment table marks.
+//
+// `init` takes the divisor of the fastest rate at or below the one
+// asked for, or the slowest, 126, for a rate below it or one of 0 or
+// less.  The mode is CONFIG's CPHA (bit 1) and CPOL (bit 2); the bit order
+// is most significant first.  The pins are set up as the product
+// specification's table asks: SCK an output at CPOL's level and MOSI an
+// output at 0, both with their input buffers connected so a program can
+// read the level the pin is driven to, and MISO an input with the pull
+// `miso_pull` names, so a bus no device drives reads 0xFF with the
+// pull-up, as the other boards' SPI drivers have it.  On the 128 MHz
+// instance the outputs use extra high drive, which the product
+// specification asks for the clock pins of the fast instances.
+//
+// What embassy-nrf and Zephyr's spi_nrfx_spim do is as in the nRF52
+// driver (`nrf_spim`): the END event cleared before a start and waited for,
+// the byte counts compared afterwards, ORC set, the pins' levels put in
+// the GPIO registers before the SPIM is enabled.
+//
+// Errata.  nRF54LM20A anomaly 8 (wrong data on MOSI when CPHA is 0, the
+// divisor is above 2 and the first bit sent is 1): the workaround is
+// IFTIMING.CSNDUR = divisor / 2 + 1 and a write of 0x82 to the instance's
+// offset 0xC84 before the START task and of 0x00 to it once STARTED has
+// been raised, which `init` and `transact` do whenever the mode and the
+// divisor ask for it.  Anomaly 69 (STOPPED not generated when the STOP task
+// comes after the last TX byte with RXDELAY above 0) does not apply, the
+// driver never gives the STOP task.  Anomaly 44 (DMA.RX.AMOUNT not
+// updated after a match event) does not apply, the driver sets no match
+// candidate.  The sheet's SPIS entry (54) concerns the target role.
+//
+// NOT IMPLEMENTED: the hardware chip select (PSEL.CSN is left unconnected),
+// the D/CX line, a transfer driven by the interrupt, the bit order and
+// the sample delay (RXDELAY stays at its reset value 2, which the
+// product specification says a low divisor may need changed), and the
+// EasyDMA list modes.  The instances SPIM00, SPIM30, the rates at 8 MHz
+// and the extra high drive are NOT VERIFIED on a board.
+//
+// SVD notes: Nordic's nrf54lm20a_application.svd declares SPIM00, SPIM20
+// to SPIM24 and SPIM30 in their secure and non-secure aliases, each at the
+// address of the SPIS, TWIM, TWIS and UARTE of the same number; the type
+// below declares the registers the driver uses, with no fields.
+
+use embedded_hal
+use nrf54_gpio
+
+pub peripheral type Nrf54Spim
+    register TASKS_START at 0x000 : u32
+    register EVENTS_STARTED at 0x100 : u32
+    register EVENTS_STOPPED at 0x104 : u32
+    register EVENTS_END at 0x108 : u32
+    register INTENCLR at 0x308 : u32
+    register ENABLE at 0x500 : u32
+    register PRESCALER at 0x52C : u32
+    register CONFIG at 0x554 : u32
+    register IFTIMING_CSNDUR at 0x5B0 : u32
+    register ORC at 0x5C0 : u32
+    register PSEL_SCK at 0x600 : u32
+    register PSEL_MOSI at 0x604 : u32
+    register PSEL_MISO at 0x608 : u32
+    register PSEL_CSN at 0x610 : u32
+    register DMA_RX_PTR at 0x704 : u32
+    register DMA_RX_MAXCNT at 0x708 : u32
+    register DMA_RX_AMOUNT at 0x70C : u32
+    register DMA_RX_LIST at 0x714 : u32
+    register DMA_TX_PTR at 0x73C : u32
+    register DMA_TX_MAXCNT at 0x740 : u32
+    register DMA_TX_AMOUNT at 0x744 : u32
+    register DMA_TX_LIST at 0x74C : u32
+
+// ENABLE: the value that makes the block a SPIM.  A TWIM's is 6.
+let ENABLE_SPIM = 7
+
+// CONFIG: the sampling edge (CPHA) and the idle level (CPOL).
+let CONFIG_CPHA = 2
+let CONFIG_CPOL = 4
+
+// PIN_CNF for an output with the input buffer connected: DIR 1, INPUT 0;
+// with extra high drive (E0E1, bits 8 to 11 and 12 to 15 = 3) on the
+// 128 MHz instance.
+let PIN_OUT = 1
+let PIN_OUT_EXTRA = 0x3301
+
+// The offset of the register the workaround of anomaly 8 writes.
+let ANOMALY_8 = 0xC84
+
+// The longest transfer on any chip of the family, and the most
+// transactions one write or read is split into: a megabyte.
+let MAX_BYTES = 255
+let MAX_CHUNKS = 4096
+
+// The polls a wait makes before it gives up: a transaction of 255 bytes
+// at the slowest rate, 16 MHz / 126, takes 16 ms, and at the core's
+// 128 MHz a poll takes well under a microsecond, so this is over 0.1
+// second at the very least and under a second.
+let POLLS = 8000000
+
+// The DMA buffers: the bytes of the write, and the bytes of the read.
+static SPIM54_TX : [u8; 255]
+static SPIM54_RX : [u8; 255]
+
+// An SPI bus on one SPIM.  `sck`, `mosi` and `miso` are its pins
+// (32 × port + n), `gpio` the ports they are on, `miso_pull` the pull of
+// the MISO pin (0 none, 1 down, 3 up), and `core_hz` the instance's core
+// clock, 16000000 for the instances 20 to 24 and 30 and 128000000 for
+// instance 00.
+pub @value
+struct Nrf54Spi
+    spim: Nrf54Spim
+    gpio: Nrf54Gpio
+    sck: Int
+    mosi: Int
+    miso: Int
+    miso_pull: Int
+    core_hz: Int
+
+// The PRESCALER divisor for `freq` Hz from a core clock of `core` Hz: the
+// smallest even number at or above core / freq, which gives the fastest
+// rate at or below `freq`, within the instance's range (2 to 126, or 4 to
+// 126 from a core clock above 16 MHz); a rate of 0 or less is the slowest.
+@no_alloc
+pub fn spim54_divisor(core: Int, freq: Int) -> Int
+    let low = if core > 16000000 then 4 else 2
+    if freq <= 0
+        return 126
+    var div = (core + freq - 1) / freq
+    if (div & 1) != 0
+        div = div + 1
+    if div < low
+        return low
+    if div > 126
+        return 126
+    div
+
+// The controller's operations carry the names of embedded-hal-nv's
+// `SpiBus`, as its own methods; `hal.spi` reaches them through the
+// board's `@hal(spi)` function.
+impl Nrf54Spi
+    // Gives the pins their levels before the SPIM owns them, disables the
+    // SPIM, connects the pins, sets the divisor and the mode, and enables
+    // it (ENABLE 7).  `mode` is the SPI mode, 0 to 3: bit 1 the clock's
+    // idle level, bit 0 the sampling edge.  With CPHA 0 and a divisor
+    // above 2 the chip needs anomaly 8's CSNDUR, which is set here.
+    // Nothing in the SPIM's interrupt is enabled: every transaction is
+    // polled.
+    @no_alloc
+    fn init(self, freq: Int, mode: Int) [hw]
+        self.spim.enable_write(0)
+        let div = spim54_divisor(self.core_hz, freq)
+        var config = 0
+        if (mode & 1) != 0
+            config = config | CONFIG_CPHA
+        if (mode & 2) != 0
+            config = config | CONFIG_CPOL
+        let out = if self.core_hz > 16000000 then PIN_OUT_EXTRA else PIN_OUT
+        // SCK idles at CPOL and MOSI at 0 once the pins are outputs.
+        if (mode & 2) != 0
+            self.gpio.port_of(self.sck).outset_write(int.shl(1, self.sck & 31))
+        else
+            self.gpio.port_of(self.sck).outclr_write(int.shl(1, self.sck & 31))
+        self.gpio.port_of(self.mosi).outclr_write(int.shl(1, self.mosi & 31))
+        self.gpio.port_of(self.sck).dirset_write(int.shl(1, self.sck & 31))
+        self.gpio.port_of(self.mosi).dirset_write(int.shl(1, self.mosi & 31))
+        self.gpio.port_of(self.sck).pin_cnf_write(self.sck & 31, out)
+        self.gpio.port_of(self.mosi).pin_cnf_write(self.mosi & 31, out)
+        self.gpio.port_of(self.miso).dirclr_write(int.shl(1, self.miso & 31))
+        self.gpio.port_of(self.miso).pin_cnf_write(self.miso & 31, int.shl(self.miso_pull & 3, 2))
+        self.spim.psel_sck_write(spi54_psel(self.sck))
+        self.spim.psel_mosi_write(spi54_psel(self.mosi))
+        self.spim.psel_miso_write(spi54_psel(self.miso))
+        self.spim.psel_csn_write(0xFFFFFFFF)
+        self.spim.prescaler_write(div)
+        self.spim.config_write(config)
+        self.spim.iftiming_csndur_write(if (mode & 1) == 0 and div > 2 then div / 2 + 1 else 2)
+        self.spim.orc_write(0xFF)
+        self.spim.dma_rx_list_write(0)
+        self.spim.dma_tx_list_write(0)
+        self.spim.intenclr_write(0xFFFFFFFF)
+        self.spim.enable_write(ENABLE_SPIM)
+
+    // Starts the bus at 1 MHz in mode 0 when nothing has started it:
+    // ENABLE is not 7, which is also what it reads when the TWIM of the
+    // same instance has been started.
+    @no_alloc
+    fn started(self) [hw]
+        if self.spim.enable_read() != ENABLE_SPIM
+            self.init(1000000, 0)
+
+    // One transaction of `ntx` bytes from the write buffer and `nrx`
+    // bytes into the read buffer: whether it ran to its END and moved
+    // every byte.  A transaction with fewer bytes to send than to
+    // receive sends the ORC byte for the rest.
+    @no_alloc
+    fn transact(self, ntx: Int, nrx: Int) -> Bool [hw]
+        self.started()
+        let s = self.spim
+        // Anomaly 8: CPHA 0 with a divisor above 2.
+        let fix = (s.config_read() & CONFIG_CPHA) == 0 and s.prescaler_read() > 2
+        s.events_started_write(0)
+        s.events_end_write(0)
+        s.dma_tx_ptr_write(addr_of(SPIM54_TX))
+        s.dma_tx_maxcnt_write(ntx)
+        s.dma_rx_ptr_write(addr_of(SPIM54_RX))
+        s.dma_rx_maxcnt_write(nrx)
+        if fix
+            hw.mmio_write(s.base + ANOMALY_8, 32, 0x82)
+        // EasyDMA reads the write buffer when the start task runs, so the
+        // program's stores to it must not move past the task.
+        hw.compiler_fence()
+        s.tasks_start_write(1)
+        if fix
+            for _i in 0..POLLS
+                if s.events_started_read() != 0
+                    break
+            hw.mmio_write(s.base + ANOMALY_8, 32, 0)
+        var done = false
+        for _i in 0..POLLS
+            if s.events_end_read() != 0
+                done = true
+                break
+        // END says EasyDMA is done with the buffers, so the program's
+        // reads of the read buffer must not move ahead of it.
+        hw.compiler_fence()
+        done and s.dma_tx_amount_read() == ntx and s.dma_rx_amount_read() == nrx
+
+    // One byte each way: writes `b` and answers the byte received while
+    // it was sent, or -1 when the transaction did not finish.
+    @no_alloc
+    fn transfer(self, b: Int) -> Int [hw]
+        hw.mem_write8(addr_of(SPIM54_TX), b & 0xFF)
+        if self.transact(1, 1)
+            return hw.mem_read8(addr_of(SPIM54_RX)) & 0xFF
+        // cov: skip — reached only when the SPIM never raises END, which a driver that has enabled it and a clock that runs cannot cause
+        -1
+
+    // Sends every byte of `data` and drops the bytes received, in
+    // transactions of at most 255 bytes.
+    @no_alloc
+    fn write(self, data: [u8]) [hw]
+        self.started()
+        let n = list.len(data)
+        for c in 0..MAX_CHUNKS
+            let done = c * MAX_BYTES
+            if done >= n
+                break
+            let chunk = if n - done > MAX_BYTES then MAX_BYTES else n - done
+            for i in 0..chunk
+                hw.mem_write8(addr_of(SPIM54_TX) + i, data[done + i] as Int)
+            let _ = self.transact(chunk, 0)
+
+    // Reads `n` bytes, clocking out 0xFF for each; a count of 0 or less
+    // reads none.  A list of bytes takes an 8-byte slot in the arena for
+    // each element on a device, which is the rt tier's.
+    @tier(rt)
+    fn read(self, n: Int) -> [u8] [hw]
+        self.started()
+        let count = if n > 0 then n else 0
+        var out: [u8] = list.with_capacity(count)
+        for c in 0..MAX_CHUNKS
+            let done = c * MAX_BYTES
+            if done >= count
+                break
+            let chunk = if count - done > MAX_BYTES then MAX_BYTES else count - done
+            let _ = self.transact(0, chunk)
+            for i in 0..chunk
+                let _ = list.try_push(out, (hw.mem_read8(addr_of(SPIM54_RX) + i) & 0xFF) as u8)
+        out
+
+// A PSEL value: the pin (32 × port + n, which is the port in bits 5 to 7
+// and the pin in bits 0 to 4), or 0xFFFFFFFF (bit 31, CONNECT, set) for a
+// pin not connected, which is -1 cut to the register's 32 bits.
+@no_alloc
+fn spi54_psel(pin: Int) -> Int
+    pin & 0xFFFFFFFF
+
+// Whether the nRF54L SPIM the driver enabled holds the internal oscillator (1) or not
+// (0), kept by `core.power.hold_flag`.
+static SPIM54_HELD : [u8; 1]
+
+// What the bus needs from the clocks.  SPIM runs on the internal
+// high-frequency oscillator and gains accuracy from the crystal (Nordic
+// Academy, clock sources), so it pins HFINT, from the ENABLE `resume`
+// writes to the one `suspend` clears.  The block's configuration registers
+// are taken to keep their values with ENABLE at 0 (the `keeps_state`
+// default); that is not verified on a chip.  The driver's own `init`
+// enables the block without a hold: the hold is the policy's, taken by
+// `resume`.
+impl Powered for Nrf54Spi
+    fn pins(self) -> Int
+        int.shl(1, core.power.HFINT)
+
+    // Disabled, with the hold given back.
+    @no_alloc
+    fn suspend(self) [hw, mutate]
+        self.spim.enable_write(0)
+        core.power.release_flag(core.power.HFINT, addr_of(SPIM54_HELD))
+
+    // Enabled again, with the hold.
+    @no_alloc
+    fn resume(self) [hw, mutate]
+        self.spim.enable_write(ENABLE_SPIM)
+        core.power.hold_flag(core.power.HFINT, addr_of(SPIM54_HELD))

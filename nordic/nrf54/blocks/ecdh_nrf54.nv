@@ -1,0 +1,382 @@
+// orbit/bsp/nordic/nrf54/blocks/ecdh_nrf54.nv — the `Ecdh` of the nRF54L: P-256 on the public key engine (PKE) of
+// the CRACEN, for LE Read Local P-256 Public Key and LE Generate DHKey.
+//
+// The Controller asks an `Ecdh` (`orbit/noble-radio/src/ll_ecdh.nv`) for the public key of a private
+// key and for the DHKey of a private key and a peer's public key.  In software one
+// multiplication of a point by a scalar takes 0.21 seconds on this core
+// (`controller/ll_p256.nv`, over `prims/p256.nv`); the engine does it in the time the status
+// line of the image reports (25 ms).
+//
+// Facts about the engine come from the nRF54LM20A Product Specification v1.0, Section 7.8.1
+// (CRACEN: ENABLE, the PKE data RAM, PK.POINTERS, PK.COMMAND, PK.CONTROL, PK.STATUS and
+// IKG.PKESTATUS) and, for what the Product Specification leaves to "see documentation", from
+// the Silex PKE sources in the nRF Connect SDK (nrf_security/src/drivers/cracen/silexpk:
+// target/hw/ba414/regs_commands.h and op_slots.h for the operation codes and the operand
+// slots, target/hw/ba414/pkhardware_ba414e.c for the order of the writes and
+// ba414_status.c for the error flags).  The sequence below is this driver's own.
+//
+// One operation:
+//   1. enable the PKE and the IKG in CRACEN.ENABLE (the RNG bit stays as it is); the engine
+//      erases its data RAM, and PK.STATUS.PKBUSY and IKG.PKESTATUS.ERASEBUSY clear when done
+//   2. write PK.COMMAND: the operation, the operand size in octets minus one (31), the
+//      curve P-256 selected (its parameters are in the hardware) and the countermeasures
+//   3. write the operands to the data RAM slots, a page of 0x200 octets each
+//   4. write PK.POINTERS (operand A, operand B, the result) and PK.CONTROL.START
+//   5. wait for PKBUSY to clear and read PK.STATUS.ERRORFLAGS
+//   6. read the result, overwrite the slots that held a key, disable the PKE
+//
+// The operands are in the native format of the engine: little endian, the least
+// significant octet at the lowest address of the slot, which is the order the HCI carries
+// them in.  The scalar multiplication runs with randomised projective coordinates and
+// scalar (RANDPROJ, RANDKE), which take a 64-bit odd factor from the true random number
+// generator in the last slot; the engine reports NOT_INVERTIBLE on a rare factor and the
+// operation is then repeated with another.  The peripheral is in the secure address space,
+// as the application core runs in the Secure state.
+
+use ll_ecdh
+use rng_nrf54
+use nrf54_chip
+let CRACEN: Int = nrf54_chip.CRACEN        // the chip package's base (nrf54_chip.nv)
+const CRACEN_ENABLE = 0x400
+const ENABLE_PKEIKG = 4
+
+// CRACENCORE: the PK registers, the IKG status, and the data RAM of the PKE.
+let CORE: Int = nrf54_chip.CRACENCORE        // the chip package's base of CRACENCORE
+const PK_POINTERS = 0x2000
+const PK_COMMAND = 0x2004
+const PK_CONTROL = 0x2008
+const PK_STATUS = 0x200C
+const IKG_PKESTATUS = 0x3024
+const RAM = 0x8000
+
+// A slot of the data RAM is 0x200 octets.
+const SLOT = 0x200
+
+// The slots of a point multiplication: the scalar (B), the point (A, X then Y), the
+// result (C, X then Y) and the blinding factor.
+const SLOT_K = 8
+const SLOT_RX = 10
+const SLOT_RY = 11
+const SLOT_PX = 12
+const SLOT_PY = 13
+const SLOT_BLIND = 15
+
+// PK.COMMAND: the operation code in bits 0 to 6, the operand size minus one in bits 8 to 17,
+// SELCURVE in bits 20 to 22 (1 is P-256), RANDKE in bit 24 and RANDPROJ in bit 25.
+const OP_PTMUL = 0x22
+const OP_PTONCURVE = 0x26
+const SIZE_P256 = 0x1F00
+const SELCURVE_P256 = 0x100000
+const COUNTERMEASURES = 0x03000000
+
+// PK.POINTERS: operand A in bits 0 to 7, operand B in 8 to 15 and the result in 16 to 23.
+const POINTERS = 0x000A080C
+
+// PK.CONTROL: START in bit 0 and CLEARIRQ in bit 1.
+const CONTROL_RUN = 3
+
+// PK.STATUS: PKBUSY in bit 16; ERRORFLAGS in bits 4 to 15.  IKG.PKESTATUS: IKGPKBUSY in
+// bit 16 and ERASEBUSY in bit 18.
+const PKBUSY = 0x10000
+const ERASE_BUSY = 0x50000
+const ERROR_MASK = 0xFFF0
+
+// The error flags (ba414_status.c): the point is not on the curve, is the point at
+// infinity, or has a coordinate out of range; and the division by a value that has no
+// inverse.
+const ERR_NOT_ON_CURVE = 0x10
+const ERR_INFINITY = 0x20
+const ERR_OUT_OF_RANGE = 0x40
+const ERR_NOT_INVERTIBLE = 0x800
+
+// Reads of the status before an operation is given up (a multiplication takes a few
+// milliseconds; the bound is about half a second).
+const WAIT_SPINS = 4000000
+
+// Repetitions of a multiplication the blinding factor made fail.
+const ATTEMPTS = 8
+
+// How many multiplications the engine repeated for a blinding factor it could not use.
+var retried = 0
+
+// `keys` and `dhkeys` count the operations done, `faults` those the engine did not
+// finish, and the `_us` fields are the time of the last and of the longest operation,
+// in microseconds.
+@value
+struct Nrf54Ecdh
+    keys: Int
+    dhkeys: Int
+    faults: Int
+    key_us: Int
+    key_us_max: Int
+    dh_us: Int
+    dh_us_max: Int
+
+@no_alloc
+fn nrf54_ecdh_new() -> Nrf54Ecdh
+    Nrf54Ecdh { keys: 0, dhkeys: 0, faults: 0, key_us: 0, key_us_max: 0, dh_us: 0, dh_us_max: 0 }
+
+// The repetitions for a blinding factor since the start.
+@no_alloc
+fn retries() -> Int [mutate]
+    retried
+
+// The address of word `j` of slot `n`.
+@no_alloc
+fn word_at(n: Int, j: Int) -> Int
+    CORE + RAM + SLOT * n + 4 * j
+
+// Word `j` of the generator of P-256, X and Y, least significant word first
+// (FIPS 186-4, Section D.1.2.3).
+@no_alloc
+fn gx_word(j: Int) -> Int
+    match j
+        0 => 0xD898C296
+        1 => 0xF4A13945
+        2 => 0x2DEB33A0
+        3 => 0x77037D81
+        4 => 0x63A440F2
+        5 => 0xF8BCE6E5
+        6 => 0xE12C4247
+        _ => 0x6B17D1F2
+
+@no_alloc
+fn gy_word(j: Int) -> Int
+    match j
+        0 => 0x37BF51F5
+        1 => 0xCBB64068
+        2 => 0x6B315ECE
+        3 => 0x2BCE3357
+        4 => 0x7C0F9E16
+        5 => 0x8EE7EB4A
+        6 => 0xFE1A7F9B
+        _ => 0x4FE342E2
+
+// Word `j` of the order of P-256, least significant word first.
+@no_alloc
+fn order_word(j: Int) -> Int
+    match j
+        0 => 0xFC632551
+        1 => 0xF3B9CAC2
+        2 => 0xA7179E84
+        3 => 0xBCE6FAAD
+        4 => 0xFFFFFFFF
+        5 => 0xFFFFFFFF
+        6 => 0x00000000
+        _ => 0xFFFFFFFF
+
+// Word `j` of the 32 octets of `v`.
+@no_alloc
+fn word32(var v: Vec[u8; 32], j: Int) -> Int
+    (v[4 * j] as Int) | ((v[4 * j + 1] as Int) << 8) | ((v[4 * j + 2] as Int) << 16) | ((v[4 * j + 3] as Int) << 24)
+
+// Word `j` of the 8 octets of `v`.
+@no_alloc
+fn word8(var v: Vec[u8; 8], j: Int) -> Int
+    (v[4 * j] as Int) | ((v[4 * j + 1] as Int) << 8) | ((v[4 * j + 2] as Int) << 16) | ((v[4 * j + 3] as Int) << 24)
+
+// Word `j` of the octets of `v` from `at`.
+@no_alloc
+fn word64(var v: Vec[u8; 64], at: Int, j: Int) -> Int
+    (v[at + 4 * j] as Int) | ((v[at + 4 * j + 1] as Int) << 8) | ((v[at + 4 * j + 2] as Int) << 16) | ((v[at + 4 * j + 3] as Int) << 24)
+
+// Whether `secret` is a private key: not zero and below the order of the curve.
+@no_alloc
+fn usable_secret(var secret: Vec[u8; 32]) -> Bool
+    var zero = true
+    for j in 0..8
+        if word32(var secret, j) != 0
+            zero = false
+    if zero
+        return false
+    for i in 0..8
+        let w = word32(var secret, 7 - i)
+        let n = order_word(7 - i)
+        if w < n
+            return true
+        if w > n
+            return false
+    false
+
+// Put the 32 octets of `v` in slot `n`.
+@no_alloc
+fn put32(n: Int, var v: Vec[u8; 32]) [hw, mutate]
+    for j in 0..8
+        hw.mem_write32(word_at(n, j), word32(var v, j))
+
+// Put the 32 octets of `v` from `at` in slot `n`.
+@no_alloc
+fn put64(n: Int, var v: Vec[u8; 64], at: Int) [hw, mutate]
+    for j in 0..8
+        hw.mem_write32(word_at(n, j), word64(var v, at, j))
+
+// Slot `n` into the 32 octets of `out` from `at`.
+@no_alloc
+fn take64(n: Int, var out: Vec[u8; 64], at: Int) [hw, mutate]
+    for j in 0..8
+        let w = hw.mem_read32(word_at(n, j))
+        for k in 0..4
+            out[at + 4 * j + k] = ((w >>> (8 * k)) & 0xFF) as u8
+
+// Slot `n` into the 32 octets of `out`.
+@no_alloc
+fn take32(n: Int, var out: Vec[u8; 32]) [hw, mutate]
+    for j in 0..8
+        let w = hw.mem_read32(word_at(n, j))
+        for k in 0..4
+            out[4 * j + k] = ((w >>> (8 * k)) & 0xFF) as u8
+
+// Overwrite slot `n` with zeros.
+@no_alloc
+fn wipe(n: Int) [hw, mutate]
+    for j in 0..8
+        hw.mem_write32(word_at(n, j), 0)
+
+// Wait, with the bound, until the engine is idle: PKBUSY clear and, after the enable, the
+// erase of the data RAM done.
+@no_alloc
+fn wait_idle() -> Bool [hw]
+    for _ in 0..WAIT_SPINS
+        if (hw.mem_read32(CORE + PK_STATUS) & PKBUSY) == 0 and (hw.mem_read32(CORE + IKG_PKESTATUS) & ERASE_BUSY) == 0
+            return true
+    false
+
+// Power the engine up and wait for it to erase its data RAM.
+@no_alloc
+fn engine_on() -> Bool [hw, mutate]
+    hw.mem_write32(CRACEN + CRACEN_ENABLE, hw.mem_read32(CRACEN + CRACEN_ENABLE) | ENABLE_PKEIKG)
+    wait_idle()
+
+// Overwrite what the operations left in the data RAM and power the engine down; the RNG
+// bit of CRACEN.ENABLE stays as it is.
+@no_alloc
+fn engine_off() [hw, mutate]
+    wipe(SLOT_K)
+    wipe(SLOT_RX)
+    wipe(SLOT_RY)
+    wipe(SLOT_PX)
+    wipe(SLOT_PY)
+    wipe(SLOT_BLIND)
+    hw.mem_write32(CRACEN + CRACEN_ENABLE, hw.mem_read32(CRACEN + CRACEN_ENABLE) & 0xFFFFFFFB)
+
+// Start the operation set up and wait for it to end: 0 when it ended well, the error
+// flags of PK.STATUS when it ended with an error, -1 when it did not end.
+@no_alloc
+fn go() -> Int [hw, mutate]
+    hw.mem_write32(CORE + PK_POINTERS, POINTERS)
+    hw.compiler_fence()
+    hw.mem_write32(CORE + PK_CONTROL, CONTROL_RUN)
+    var ended = false
+    for _ in 0..WAIT_SPINS
+        if (hw.mem_read32(CORE + PK_STATUS) & PKBUSY) == 0
+            ended = true
+            break
+    hw.compiler_fence()
+    if not ended
+        return 0 - 1
+    hw.mem_read32(CORE + PK_STATUS) & ERROR_MASK
+
+// Check that the point in `peer` (X then Y) is a point of P-256: both coordinates below the
+// prime and on the curve equation.  0 when it is, an error flag when it is not, -1 when the
+// engine did not finish.
+@satisfies("REQ-BLE-CTL-045")
+@no_alloc
+fn check_point(var peer: Vec[u8; 64]) -> Int [hw, mutate]
+    hw.mem_write32(CORE + PK_COMMAND, OP_PTONCURVE | SIZE_P256 | SELCURVE_P256)
+    put64(SLOT_PX, var peer, 0)
+    put64(SLOT_PY, var peer, 32)
+    go()
+
+// One attempt at the multiplication of the point by `secret`: the generator when
+// `generator`, else the point in `peer`.  The result is in the slots SLOT_RX and SLOT_RY.
+@no_alloc
+fn multiply(var secret: Vec[u8; 32], generator: Bool, var peer: Vec[u8; 64], var blind: Vec[u8; 8]) -> Int [hw, mutate]
+    hw.mem_write32(CORE + PK_COMMAND, OP_PTMUL | SIZE_P256 | SELCURVE_P256 | COUNTERMEASURES)
+    put32(SLOT_K, var secret)
+    if generator
+        for j in 0..8
+            hw.mem_write32(word_at(SLOT_PX, j), gx_word(j))
+            hw.mem_write32(word_at(SLOT_PY, j), gy_word(j))
+    else
+        put64(SLOT_PX, var peer, 0)
+        put64(SLOT_PY, var peer, 32)
+    // The factor is odd: its least significant bit is set.
+    hw.mem_write32(word_at(SLOT_BLIND, 0), word8(var blind, 0) | 1)
+    hw.mem_write32(word_at(SLOT_BLIND, 1), word8(var blind, 1))
+    for j in 2..8
+        hw.mem_write32(word_at(SLOT_BLIND, j), 0)
+    go()
+
+// The multiplication with a fresh blinding factor for each attempt: 0 when the result is in
+// the slots, else the last error.
+@satisfies("REQ-BLE-CTL-045")
+@no_alloc
+fn multiply_retry(var secret: Vec[u8; 32], generator: Bool, var peer: Vec[u8; 64]) -> Int [hw, mutate]
+    var blind: Vec[u8; 8] = Vec.new()
+    for _ in 0..8
+        let _z = blind.push(0)
+    var code = 0 - 1
+    for _ in 0..ATTEMPTS
+        if not rng_nrf54.take8(var blind)
+            return 0 - 1
+        // Enabling a module of CRACEN may erase the engine's data RAM again: the multiplication writes its slots after the erase is done.
+        let _idle = wait_idle()
+        code = multiply(var secret, generator, var peer, var blind)
+        if code != ERR_NOT_INVERTIBLE
+            return code
+        retried = retried + 1
+    code
+
+// The microseconds on the clock of the board.
+@no_alloc
+fn now_us() -> Int [hw]
+    hal.timer.ticks_us()
+
+impl Ecdh[hw, mutate] for Nrf54Ecdh
+    fn public_key(var self, var secret: Vec[u8; 32], var out: Vec[u8; 64]) -> Bool [hw, mutate]
+        if not usable_secret(var secret)
+            return false
+        let t0 = now_us()
+        var ok = false
+        if engine_on()
+            if multiply_retry(var secret, true, var out) == 0
+                take64(SLOT_RX, var out, 0)
+                take64(SLOT_RY, var out, 32)
+                ok = true
+        engine_off()
+        if not ok
+            self.faults = self.faults + 1
+            return false
+        let dt = now_us() - t0
+        self.keys = self.keys + 1
+        self.key_us = dt
+        if dt > self.key_us_max
+            self.key_us_max = dt
+        true
+
+    fn dhkey(var self, var secret: Vec[u8; 32], var peer: Vec[u8; 64], var out: Vec[u8; 32]) -> Bool [hw, mutate]
+        let t0 = now_us()
+        var done = false
+        // A point that is no key is the Host's mistake; anything else is the engine's.
+        var bad_point = false
+        if engine_on()
+            let check = check_point(var peer)
+            if check > 0 and (check & (ERR_NOT_ON_CURVE | ERR_INFINITY | ERR_OUT_OF_RANGE)) != 0
+                bad_point = true
+            if check == 0 and multiply_retry(var secret, false, var peer) == 0
+                take32(SLOT_RX, var out)
+                done = true
+        engine_off()
+        if not done
+            if not bad_point
+                self.faults = self.faults + 1
+            return false
+        let dt = now_us() - t0
+        self.dhkeys = self.dhkeys + 1
+        self.dh_us = dt
+        if dt > self.dh_us_max
+            self.dh_us_max = dt
+        true
+
+    fn faults(var self) -> Int [hw, mutate]
+        self.faults

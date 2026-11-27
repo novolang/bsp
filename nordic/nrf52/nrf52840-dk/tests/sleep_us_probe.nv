@@ -1,0 +1,88 @@
+// sleep_us_probe: what core.rt.sleep_us takes, timed on the 32.768 kHz
+// crystal, for tests/sleep.sh to run with no debugger attached.
+//
+// One task sleeps 500 microseconds twenty times, then 20 microseconds
+// fifty times, then 1.2 seconds once, and each figure is the difference
+// of RTC0's counter across the sleeps, in microseconds. RTC0 counts the
+// crystal and nothing else, so the figures do not depend on the board's
+// clock (hal.timer, which counts the 16 MHz clock the chip starts on,
+// the internal oscillator, and runs 0.8 per cent fast on this DK). The
+// figures go out on UARTE0, the J-Link's virtual COM port, as they are
+// made: a letter, `=`, the number and a newline, three lines every second
+// once the sleeps are over:
+//
+//   R  the 500 microsecond sleeps: twenty
+//   S  the 20 microsecond sleeps: fifty
+//   L  the 1.2 second sleep
+//
+// The sleeps start 150 ms after reset. `probe-rs reset` holds the core
+// for about 32 ms, beginning some 3.5 ms after the reset, a gap in every
+// clock the core reads: a probe that sleeps inside it reads 32 ms too
+// much on its first figure, which is the stop and not the sleep.
+//
+// Built with `--hci-uart=physical`.
+
+use core.rt
+
+const RTC0 = 0x4000B000
+const BAUD = 115200
+const RTC_COUNTER = 0x504
+const RTC_MASK = 0xFFFFFF
+
+var elapsed_500 = 0
+var elapsed_20 = 0
+var elapsed_long = 0
+
+// RTC0's counts since `from`, in microseconds (a count is 15625/512).
+fn rtc_us_since(from: Int) -> Int [hw]
+    ((hw.mem_read32(RTC0 + RTC_COUNTER) - from) & RTC_MASK) * 15625 / 512
+
+fn sleeper() [hw, time, mutate]
+    var t0 = hw.mem_read32(RTC0 + RTC_COUNTER)
+    for _i in 0..20
+        core.rt.sleep_us(500)
+    elapsed_500 = rtc_us_since(t0)
+    t0 = hw.mem_read32(RTC0 + RTC_COUNTER)
+    for _i in 0..50
+        core.rt.sleep_us(20)
+    elapsed_20 = rtc_us_since(t0)
+    t0 = hw.mem_read32(RTC0 + RTC_COUNTER)
+    core.rt.sleep_us(1200000)
+    elapsed_long = rtc_us_since(t0)
+
+// The decimal digits of `n`, to UARTE0.
+fn put_num(n: Int) [hw, mutate]
+    var d = 1000000000
+    var started = false
+    var v = n
+    for _i in 0..10
+        let q = v / d
+        v = v - q * d
+        if q > 0 or started or d == 1
+            hal.uart.write_byte(48 + q)
+            started = true
+        d = d / 10
+
+fn put_line(letter: Int, n: Int) [hw, mutate]
+    hal.uart.write_byte(letter)
+    hal.uart.write_byte(61)
+    put_num(n)
+    hal.uart.write_byte(10)
+
+fn main() [hw, time, mutate]
+    bsp.board.init()
+    hal.uart.init(BAUD)
+    // RTC0 counts the crystal: start it, wait for it, start the RTC.
+    hal.clock.lf_start()
+    for _i in 0..4000000
+        if hal.clock.lf_started() != 0
+            break
+    hw.mem_write32(RTC0 + 0x000, 1)
+    hal.timer.delay_ms(150)
+    core.rt.spawn(sleeper)
+    core.rt.run()
+    while true
+        put_line(82, elapsed_500)
+        put_line(83, elapsed_20)
+        put_line(76, elapsed_long)
+        hal.timer.delay_ms(1000)

@@ -1,0 +1,65 @@
+// uart_try_write — the DK's VCOM0 through `hal.uart.try_write_byte`: UARTE30 at 115200 baud, hardware flow control, built
+// with `--hci-uart=physical`.  The program sends a banner, then 256 bytes (the values 0 to 255) of which each is offered until
+// the transmitter takes it, counting the offers that answered -1, then a line with the counts, and then waits.  The call never
+// waits for the line, so the loop that offers the byte is the program's own: tests/run.sh reads the 256 bytes in order and the
+// line `try_write <offers> <busy> <refused>` (ten digits each) and checks that the bytes arrived whole and in order and that the transmitter answered
+// -1 at least once (a byte at 115200 baud takes 87 microseconds, which a call returning at once outruns).  After the 256 bytes the
+// program hands `hal.uart.try_write_buf` a buffer of 259 octets (the values 7 k modulo 256), the longest HCI packet, offers it until the
+// transmitter takes it, offers it a second time while it goes (`refused` is 1 when that offer answered -1) and asks with a transmit of 0 octets until the transfer has ended; the 259 octets follow the 256 in the line.
+
+fn put_line(prefix: Str, offers: Int, busy: Int, refused: Int) [hw]
+    hal.uart.write_byte('\n')
+    for i in 0..str.len(prefix)
+        hal.uart.write_byte(str.byte_at_or(prefix, i, 0))
+    hal.uart.write_byte(' ')
+    put_int(offers)
+    hal.uart.write_byte(' ')
+    put_int(busy)
+    hal.uart.write_byte(' ')
+    put_int(refused)
+    hal.uart.write_byte('\n')
+
+// `v` as ten decimal digits, leading zeros kept.
+fn put_int(v: Int) [hw]
+    var scale = 1000000000
+    var rest = v
+    for _ in 0..10
+        hal.uart.write_byte(48 + rest / scale)
+        rest = rest % scale
+        scale = scale / 10
+
+// The 259 octets of the buffer, in RAM for EasyDMA.
+static PACKET : [u8; 259]
+
+fn main() [hw]
+    bsp.board.init()
+    hal.uart.init(115200)
+    let banner = "try_write ready"
+    for i in 0..str.len(banner)
+        hal.uart.write_byte(str.byte_at_or(banner, i, 0))
+    hal.uart.write_byte('\n')
+    var offers = 0
+    var busy = 0
+    for b in 0..256
+        // A byte takes 87 microseconds at 115200 baud, so a bound of a million offers is far beyond it.
+        for _ in 0..1000000
+            offers = offers + 1
+            if hal.uart.try_write_byte(b) == 0
+                break
+            busy = busy + 1
+    for k in 0..259
+        hw.mem_write8(addr_of(PACKET) + k, (7 * k) & 255)
+    // The transfer takes 22 milliseconds at 115200 baud, and the first offer finds the transmitter free: a second offer while it goes is refused.
+    var refused = 0
+    for _ in 0..1000000
+        if hal.uart.try_write_buf(addr_of(PACKET), 259) == 0
+            break
+    if hal.uart.try_write_buf(addr_of(PACKET), 259) == 0 - 1
+        refused = 1
+    for _ in 0..100000000
+        if hal.uart.try_write_buf(0, 0) == 0
+            break
+    // The last octet must have left before the line is written.
+    put_line("try_write", offers, busy, refused)
+    while true
+        pass

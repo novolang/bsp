@@ -1,0 +1,99 @@
+// nrf54_grtc_sleep -- the timer the idle task of Nordic's nRF54L sleeps on,
+// a compare channel of the GRTC.
+//
+// The scheduler's tick is SysTick, which counts the processor clock, and
+// the nRF54L application core gates that clock while it sleeps in `wfi`:
+// a deadline programmed into SysTick then passes only while a debugger is
+// attached, and a program with none sleeps at its first `core.rt.sleep_ms`
+// or `core.rt.park` for as long as no other interrupt comes (measured on
+// the nRF54LM20 DK: a Host parked with a ceiling of 50 ms slept for 19.7
+// seconds, until the probe read its memory).  The GRTC counts microseconds
+// from the 16 MHz clock while the high-frequency clock is active and from
+// the 32.768 kHz clock in the other power modes (nrf54_grtc.nv), so a
+// compare of it wakes the core from `wfi` with nothing attached.
+//
+// The family runtime (orbit/bsp/nordic/nrf54/runtime/startup.nv) exports
+// `start` and `stop` as the two functions the arch port calls, and
+// `on_interrupt` is the handler of the GRTC's line
+// (docs/embedded/runtime-contract.md, "The idle task's timer"):
+//
+//   - `start(us)` arranges one interrupt at least `us` microseconds
+//     later and answers 0. It answers 1, and arranges nothing, for a
+//     window under `IDLE_MIN_US`, which the compare could miss because
+//     the counter moves while the registers are written; the port's idle
+//     task spins through an answer of 1, which costs power and is
+//     correct;
+//   - `stop()` cancels the window and answers the microseconds the
+//     counter counted since `start`;
+//   - `on_interrupt` clears the compare and pends PendSV, which runs the
+//     scheduler.
+//
+// The window uses compare channel `chan` of the interrupt group the
+// core's SYSCOUNTER index names, which the board gives (the application
+// core in the Secure state uses index and group 2). The channel is the
+// idle task's alone: the Link Layer's event timing takes the low ones.
+// The line runs at the lowest priority, so the scheduler's critical
+// sections mask it.
+
+use core.rt
+use nrf54_grtc
+
+// The shortest window the compare takes, in microseconds: the write of
+// the compare value takes a few, and a value the counter has passed
+// raises the event at once, which would end a window nobody asked to end.
+let IDLE_MIN_US = 100
+
+// SCB's ICSR and its PENDSVSET bit, which the compare's interrupt writes.
+let SCB_ICSR_ADDR = 0xE000ED04
+let SCB_ICSR_PENDSVSET = 0x10000000
+
+// The counter's reading when the window started.
+var idle_t0 = 0
+
+// The GRTC as the board's clock, the compare channel the window uses and
+// the group's NVIC line.
+pub @value
+struct Nrf54GrtcSleep
+    clock: Nrf54GrtcClock
+    chan: Int
+    irq: Int
+
+impl Nrf54GrtcSleep
+    // The window of at least `us` microseconds. Answers 0 when the GRTC
+    // holds it and 1 when it does not.
+    @no_alloc
+    fn start(self, us: Int) -> Int [hw, mutate]
+        if us < IDLE_MIN_US
+            return 1
+        let now = self.clock.now_us()
+        idle_t0 = now
+        self.clock.compare_set(self.chan, now + us)
+        self.clock.grtc.intenset2_write(int.shl(1, self.chan))
+        let irq = self.irq
+        hw.mmio_write(0xE000E400 + irq, 8, 0xFF)
+        hw.mmio_write(0xE000E280 + 4 * int.shr_logical(irq, 5), 32, int.shl(1, irq & 31))
+        hw.mmio_write(0xE000E100 + 4 * int.shr_logical(irq, 5), 32, int.shl(1, irq & 31))
+        0
+
+    // Cancels the window and answers the microseconds the counter counted
+    // since `start`.
+    @no_alloc
+    fn stop(self) -> Int [hw, mutate]
+        self.clock.grtc.intenclr2_write(int.shl(1, self.chan))
+        self.clock.compare_clear(self.chan)
+        let _ = self.clock.compare_fired(self.chan)
+        let irq = self.irq
+        hw.mmio_write(0xE000E280 + 4 * int.shr_logical(irq, 5), 32, int.shl(1, irq & 31))
+        self.clock.now_us() - idle_t0
+
+    // The GRTC's interrupt: the compare is cleared and read back before
+    // the handler returns, since a write to a peripheral can still be in
+    // flight when the handler exits and an event still set raises the
+    // interrupt again. Then PendSV, which runs the scheduler on the way
+    // out.
+    @no_alloc
+    fn on_interrupt(self) [hw, mutate]
+        if self.clock.compare_fired(self.chan)
+            self.clock.compare_clear(self.chan)
+            let _ = self.clock.compare_fired(self.chan)
+        hw.mmio_write(SCB_ICSR_ADDR, 32, SCB_ICSR_PENDSVSET)

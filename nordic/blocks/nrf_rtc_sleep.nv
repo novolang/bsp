@@ -1,0 +1,168 @@
+// nrf_rtc_sleep: the timer the idle task of Nordic's nRF52 sleeps on,
+// an RTC counting the 32.768 kHz low-frequency clock.
+//
+// The scheduler's tick is SysTick, which counts the processor clock, and
+// the nRF52 stops that clock while the core sleeps in `wfi`: the CPU
+// chapter of the nRF52840 Product Specification (v1.11) says "The
+// SysTick's clock will only tick when the CPU is running or when the
+// system is in debug interface mode". A deadline programmed into SysTick
+// therefore passes only while a debugger is attached. The RTC chapter
+// says the RTC "is able to run while the HFCLK is OFF", so a compare of
+// the RTC wakes the core from `wfi` with nothing attached.
+//
+// The family runtime (orbit/bsp/nordic/nrf52/runtime/startup.nv) exports
+// `start` and `stop` as the two functions the arch port calls, and
+// `on_interrupt` is the handler of the RTC's line
+// (docs/embedded/runtime-contract.md, item 6):
+//
+//   - `start(us)` arranges one interrupt `us` microseconds later, less
+//     up to one count, and answers 0. It answers 1, and arranges nothing, while the
+//     timer cannot hold a window yet: the first call only brings the RTC
+//     up, a call while the low-frequency clock still starts only starts
+//     it, and a window under four counts is too short for the compare
+//     (the RTC chapter: with the counter at N, a CC of N+2 is guaranteed
+//     to fire and N or N+1 may not; four leaves the write and the read
+//     of the counter their own count). The port's idle task spins through
+//     an answer of 1, which costs power and is correct;
+//   - `stop()` cancels the window and answers the microseconds the RTC
+//     counted since `start`;
+//   - `on_interrupt` clears the compare event and pends PendSV, which
+//     runs the scheduler.
+//
+// The RTC runs free once brought up: COUNTER is 24 bits, 512 s, and a
+// window is at most 30 s, so the difference of two readings, modulo 2^24,
+// is the time between them. `start` keeps the counter's reading in
+// CC[1], which no compare uses, and `stop` reads it back. The counter
+// is read with the RTC running, part way through a count, and the
+// compare comes N counts after that count began, so a window of N counts
+// is between N-1 and N counts long: up to one count (30.52 µs) shorter
+// than the counts asked for. The microseconds `start` is given are
+// rounded up to whole counts, 30.52 µs each, and `stop` rounds the
+// elapsed counts down, but it reads the difference of two counter
+// readings, which can be one count more than the time that passed. The
+// scheduler's deadline for a `sleep_us` carries a scheduler tick more
+// than the sleep asks for (15.6 µs) and a wake costs about 20 µs, so a
+// sleep of 500 µs measured 551 µs on average on the nRF52840-DK (twenty
+// of them 11,016 µs, by RTC0).
+//
+// The low-frequency clock is started from the 32.768 kHz crystal, the
+// source every Nordic DK carries (LFCLKSRC 1, as the family runtime's
+// `clock_lf_start`), unless it runs already: the source cannot change
+// while the clock runs, so a program that started the RC oscillator
+// first (the watchdog does, when no other source runs) sleeps on the RC
+// oscillator, within ±4.5 % uncalibrated. The crystal takes up to
+// 250 ms to start, and the answers of 1 above carry the idle task
+// through it.
+//
+// RTC2 is the instance, which the nRF52832 and the nRF52840 both have at
+// 0x40024000 on line 36; the BLE controller takes RTC0. The line runs
+// at the lowest priority, 0xFF, so the scheduler's critical sections
+// mask it. A TIMER would also run in sleep, but it keeps the 16 MHz
+// clock running while it counts, which the board's uptime clock already
+// does (nrf_uptime_clock.nv); the RTC needs the 32.768 kHz clock alone.
+//
+// Errata: none of the nRF52840's or the nRF52832's concerns an RTC
+// started and left running; the RTC chapter's rule above for a compare
+// close to the counter is why a window is at least four counts.
+
+// The RTC's registers, offsets from its base.
+let RTC_TASKS_START = 0x000
+let RTC_TASKS_STOP = 0x004
+let RTC_TASKS_CLEAR = 0x008
+let RTC_EVENTS_COMPARE0 = 0x140
+let RTC_INTENSET = 0x304
+let RTC_INTENCLR = 0x308
+let RTC_COUNTER = 0x504
+let RTC_PRESCALER = 0x508
+let RTC_CC0 = 0x540
+let RTC_CC1 = 0x544
+
+// INTENSET and INTENCLR bit for COMPARE[0].
+let RTC_INT_COMPARE0 = 0x10000
+
+// The CLOCK block's registers, offsets from its base: the start task,
+// whether it was triggered, the running state and the source.
+let CLOCK_TASKS_LFCLKSTART = 0x008
+let CLOCK_LFCLKRUN = 0x414
+let CLOCK_LFCLKSTAT = 0x418
+let CLOCK_LFCLKSRC = 0x518
+let CLOCK_LFCLKSRC_XTAL = 1
+let CLOCK_LFCLKSTAT_STATE = 0x10000
+
+// The counter's 24 bits, and the counts a window must have.
+let RTC_MASK = 0xFFFFFF
+let RTC_MIN_COUNTS = 4
+
+// SCB's ICSR and its PENDSVSET bit, which the compare's interrupt writes.
+let SCB_ICSR_ADDR = 0xE000ED04
+let SCB_ICSR_PENDSVSET = 0x10000000
+
+// Set once the RTC has been brought up this run. A reset leaves the
+// RTC's registers as they were, so the registers cannot say it.
+var rtc_sleep_ready = 0
+
+// The RTC at `base`, the CLOCK block at `clock`, and the RTC's NVIC line.
+pub @value
+struct NrfRtcSleep
+    base: Int
+    clock: Int
+    irq: Int
+
+impl NrfRtcSleep
+    // The window of at least `us` microseconds. Answers 0 when the RTC
+    // holds it and 1 when it does not yet.
+    @no_alloc
+    fn start(self, us: Int) -> Int [hw, mutate]
+        if (hw.mmio_read(self.clock + CLOCK_LFCLKSTAT, 32) & CLOCK_LFCLKSTAT_STATE) == 0
+            if (hw.mmio_read(self.clock + CLOCK_LFCLKRUN, 32) & 1) == 0
+                hw.mmio_write(self.clock + CLOCK_LFCLKSRC, 32, CLOCK_LFCLKSRC_XTAL)
+                hw.mmio_write(self.clock + CLOCK_TASKS_LFCLKSTART, 32, 1)
+            return 1
+        if rtc_sleep_ready == 0
+            rtc_sleep_ready = 1
+            hw.mmio_write(self.base + RTC_TASKS_STOP, 32, 1)
+            hw.mmio_write(self.base + RTC_PRESCALER, 32, 0)
+            hw.mmio_write(self.base + RTC_INTENCLR, 32, RTC_INT_COMPARE0)
+            hw.mmio_write(self.base + RTC_TASKS_CLEAR, 32, 1)
+            hw.mmio_write(self.base + RTC_TASKS_START, 32, 1)
+            return 1
+        // A microsecond is 32768 / 1000000 = 512 / 15625 of a count.
+        let counts = (us * 512 + 15624) / 15625
+        if counts < RTC_MIN_COUNTS
+            return 1
+        let c0 = hw.mmio_read(self.base + RTC_COUNTER, 32)
+        hw.mmio_write(self.base + RTC_CC1, 32, c0)
+        hw.mmio_write(self.base + RTC_CC0, 32, (c0 + counts) & RTC_MASK)
+        hw.mmio_write(self.base + RTC_EVENTS_COMPARE0, 32, 0)
+        let _ = hw.mmio_read(self.base + RTC_EVENTS_COMPARE0, 32)
+        hw.mmio_write(self.base + RTC_INTENSET, 32, RTC_INT_COMPARE0)
+        let irq = self.irq
+        hw.mmio_write(0xE000E400 + irq, 8, 0xFF)
+        hw.mmio_write(0xE000E280 + (irq / 32) * 4, 32, int.shl(1, irq & 31))
+        hw.mmio_write(0xE000E100 + (irq / 32) * 4, 32, int.shl(1, irq & 31))
+        0
+
+    // Cancels the window and answers the microseconds the RTC counted
+    // since `start`, to the whole microsecond below.
+    @no_alloc
+    fn stop(self) -> Int [hw]
+        hw.mmio_write(self.base + RTC_INTENCLR, 32, RTC_INT_COMPARE0)
+        hw.mmio_write(self.base + RTC_EVENTS_COMPARE0, 32, 0)
+        let _ = hw.mmio_read(self.base + RTC_EVENTS_COMPARE0, 32)
+        let irq = self.irq
+        hw.mmio_write(0xE000E280 + (irq / 32) * 4, 32, int.shl(1, irq & 31))
+        let counts = (hw.mmio_read(self.base + RTC_COUNTER, 32) - hw.mmio_read(self.base + RTC_CC1, 32)) & RTC_MASK
+        counts * 15625 / 512
+
+    // The RTC's interrupt: the compare event is cleared and read back
+    // before the handler returns, since on the Cortex-M4 a write to a
+    // peripheral can still be in flight when the handler exits, and an
+    // event still set raises the interrupt again (nRF52840 Product
+    // Specification v1.7, Peripheral interface). Then PendSV, which runs
+    // the scheduler on the way out.
+    @no_alloc
+    fn on_interrupt(self) [hw]
+        if hw.mmio_read(self.base + RTC_EVENTS_COMPARE0, 32) != 0
+            hw.mmio_write(self.base + RTC_EVENTS_COMPARE0, 32, 0)
+            let _ = hw.mmio_read(self.base + RTC_EVENTS_COMPARE0, 32)
+        hw.mmio_write(SCB_ICSR_ADDR, 32, SCB_ICSR_PENDSVSET)

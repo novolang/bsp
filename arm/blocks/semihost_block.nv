@@ -1,0 +1,281 @@
+// semihost_block — a block device in a file on the debug host, through
+// Arm semihosting, for a machine that models no storage.
+//
+// The QEMU MPS2 machines have no storage device: no SD or MMC
+// controller, no CFI flash and no NAND, and they refuse every `-drive`
+// interface.  What a program there can keep from one run to the next is
+// a file on the host, which semihosting reaches: the core executes
+// `bkpt #0xAB`, the host performs the request, and the core resumes with
+// the answer in r0 (Arm's Semihosting for AArch32 and AArch64, the
+// SYS_OPEN, SYS_SEEK, SYS_READ and SYS_WRITE operations).  QEMU serves
+// the requests under `-semihosting`, and resolves a relative path
+// against the directory QEMU runs in.
+//
+// The device is `blocks` blocks of 512 bytes in the file
+// `novo_block.img`.  The first request opens the file for reading and
+// writing; when it does not exist, the driver creates it and writes
+// every block erased, 0xFF in every byte, as flash reads after an erase,
+// so the first read of a block reads 0xFF and not what the host file
+// system left there.  The open is tried once, so a machine with no
+// semihosting host fails every request the same way.
+//
+// A request halts the core until the host has finished it, so each
+// method has finished its operation when it returns, and none raises an
+// interrupt.  The bytes move through one 512-byte buffer of the driver's
+// own, in RAM, whose address the read and write requests take; the
+// requests' parameter blocks and the file's name are two more small
+// buffers.  No method allocates.
+//
+// `SemihostBlock` has the methods of embedded-hal-nv's `BlockDevice`, by
+// name, as its own: the open file is module state, so the methods are
+// `[mutate]`.  `hal.block` reaches them through the board's
+// `@hal(block)` function.
+//
+// It also has the methods of the catalogue's flash drivers, by the same
+// names and with the same answers (docs/embedded/bsp.md, "A block device
+// on the chip's flash keeps to its region"), so `hal.block`'s region
+// surface works under QEMU as on a board: `erase_size` (a block, 512
+// bytes), `write_size` (a 32-bit word, 4 bytes), `erase(addr)`,
+// `write(addr, buf)` and `read(addr, n, buf)`, an address being a byte
+// offset into the file.  `write` keeps the rules of NOR flash: it only
+// clears bits, and refuses with FLASH_SETS_BITS, before it writes
+// anything, a byte that would set one.  A write reads the block it
+// lands in and writes the whole block back, so it costs two requests.
+
+// The semihosting operations.
+let SYS_OPEN = 0x01
+let SYS_WRITE = 0x05
+let SYS_READ = 0x06
+let SYS_SEEK = 0x0A
+
+// SYS_OPEN's modes: 3 is "r+b", an existing file for reading and
+// writing, and 7 is "w+b", a file created or truncated for both.
+let OPEN_READ_WRITE = 3
+let OPEN_CREATE = 7
+
+// The bytes of a block, and what an erased byte reads.
+let BLOCK_BYTES = 512
+let ERASED = 0xFF
+
+// The bytes a write programs at a time, as the flash drivers' word.
+let SH_WORD_BYTES = 4
+
+// What `erase`, `write` and `read` answer, by the catalogue's names.
+pub const FLASH_OK = 0
+// An address, or a byte of the access, outside the device.
+pub const FLASH_OUTSIDE_REGION = 1
+// An erase not at a block's first byte, or a write whose address or
+// length is not a whole number of words.
+pub const FLASH_MISALIGNED = 2
+// A write that would turn a bit the file holds at 0 back into 1.
+pub const FLASH_SETS_BITS = 3
+// The host refused the request.
+pub const FLASH_FAILED = 5
+
+// The file's name, as the host is asked to open it.
+let BLOCK_FILE = "novo_block.img"
+
+// The file's handle, or -1, and whether the open has been tried.  A
+// module-level variable is one variable with every other module's of
+// the same name in an image, so each name carries the driver's prefix.
+var shblk_fd = -1
+var shblk_tried = false
+
+// The block's bytes on their way to and from the host, the parameter
+// block of a request (up to three words), and the file's name with its
+// terminating zero.
+static SH_BLOCK_BUF : [u8; 512]
+static SH_BLOCK_ARGS : [u8; 12]
+static SH_BLOCK_PATH : [u8; 16]
+
+pub @value
+struct SemihostBlock
+    blocks: Int
+
+impl SemihostBlock
+    @no_alloc
+    fn block_size(self) -> Int
+        BLOCK_BYTES
+
+    @no_alloc
+    fn block_count(self) -> Int
+        self.blocks
+
+    // Replaces `dst`'s bytes with block `block`'s 512; false, with `dst`
+    // empty, for a block the device does not have and for a request the
+    // host refuses.
+    @no_alloc
+    fn read_block(self, block: Int, var dst: Vec[u8; 512]) -> Bool [hw, mutate]
+        dst.clear()
+        if not self.seek_block(block)
+            return false
+        if request(SYS_READ, shblk_fd, addr_of(SH_BLOCK_BUF), BLOCK_BYTES) != 0
+            // cov: skip — runs only when the host's file is shorter than the device, which the driver's own format never leaves
+            return false
+        for i in 0..BLOCK_BYTES
+            let _ = dst.push(hw.mem_read8(addr_of(SH_BLOCK_BUF) + i) as u8)
+        true
+
+    // Writes `src`'s bytes to block `block`; a byte past `src`'s length
+    // is written as an erased byte.  False for a block the device does
+    // not have and for a request the host refuses.
+    @no_alloc
+    fn write_block(self, block: Int, var src: Vec[u8; 512]) -> Bool [hw, mutate]
+        if not self.seek_block(block)
+            return false
+        let n = src.len()
+        for i in 0..BLOCK_BYTES
+            hw.mem_write8(addr_of(SH_BLOCK_BUF) + i, if i < n then src[i] as Int else ERASED)
+        self.write_buf()
+
+    // Writes block `block` erased, 0xFF in every byte; false for a block
+    // the device does not have and for a request the host refuses.
+    @no_alloc
+    fn erase_block(self, block: Int) -> Bool [hw, mutate]
+        if not self.seek_block(block)
+            return false
+        fill_erased()
+        self.write_buf()
+
+    // The bytes an erase clears: one block.
+    @no_alloc
+    fn erase_size(self) -> Int
+        BLOCK_BYTES
+
+    // The bytes a write programs at a time: a 32-bit word.
+    @no_alloc
+    fn write_size(self) -> Int
+        SH_WORD_BYTES
+
+    // Writes the block whose first byte is `addr` erased.
+    // FLASH_OUTSIDE_REGION for an address outside the device,
+    // FLASH_MISALIGNED for one that is not a block's first byte,
+    // FLASH_FAILED when the host refuses the request.
+    @no_alloc
+    fn erase(self, addr: Int) -> Int [hw, mutate]
+        if addr < 0 or addr >= self.blocks * BLOCK_BYTES
+            return FLASH_OUTSIDE_REGION
+        if addr % BLOCK_BYTES != 0
+            return FLASH_MISALIGNED
+        if self.erase_block(addr / BLOCK_BYTES)
+            return FLASH_OK
+        // cov: skip — runs only when the host refuses a write to the file the driver opened
+        FLASH_FAILED
+
+    // Programs `src`'s bytes from `addr`, inside one block: the block is
+    // read, each byte checked to clear bits only, and written back with
+    // the new bytes in it.  FLASH_OUTSIDE_REGION for bytes outside the
+    // device or across a block's end, FLASH_MISALIGNED for an address or
+    // length that is not a whole number of words, FLASH_SETS_BITS for a
+    // byte that would set a bit (nothing is written then), FLASH_FAILED
+    // when the host refuses a request.
+    @no_alloc
+    fn write(self, addr: Int, var src: Vec[u8; 512]) -> Int [hw, mutate]
+        let n = src.len()
+        let off = addr % BLOCK_BYTES
+        if addr < 0 or addr + n > self.blocks * BLOCK_BYTES or off + n > BLOCK_BYTES
+            return FLASH_OUTSIDE_REGION
+        if addr % SH_WORD_BYTES != 0 or n % SH_WORD_BYTES != 0
+            return FLASH_MISALIGNED
+        if not self.load(addr / BLOCK_BYTES)
+            // cov: skip — runs only when the host refuses a read of the file the driver opened
+            return FLASH_FAILED
+        for i in 0..n
+            let held = hw.mem_read8(addr_of(SH_BLOCK_BUF) + off + i)
+            if ((src[i] as Int) & (held ^ 0xFF)) != 0
+                return FLASH_SETS_BITS
+        for i in 0..n
+            hw.mem_write8(addr_of(SH_BLOCK_BUF) + off + i, src[i] as Int)
+        if not self.seek_block(addr / BLOCK_BYTES) or not self.write_buf()
+            // cov: skip — runs only when the host refuses a write to the file the driver opened
+            return FLASH_FAILED
+        FLASH_OK
+
+    // Replaces `dst`'s bytes with the `n` bytes from `addr`, inside one
+    // block.  FLASH_OUTSIDE_REGION for bytes outside the device, across
+    // a block's end, or more than 512, FLASH_FAILED when the host
+    // refuses the request.
+    @no_alloc
+    fn read(self, addr: Int, n: Int, var dst: Vec[u8; 512]) -> Int [hw, mutate]
+        dst.clear()
+        let off = addr % BLOCK_BYTES
+        if addr < 0 or n < 0 or addr + n > self.blocks * BLOCK_BYTES or off + n > BLOCK_BYTES
+            return FLASH_OUTSIDE_REGION
+        if not self.load(addr / BLOCK_BYTES)
+            // cov: skip — runs only when the host refuses a read of the file the driver opened
+            return FLASH_FAILED
+        for i in 0..n
+            let _ = dst.push(hw.mem_read8(addr_of(SH_BLOCK_BUF) + off + i) as u8)
+        FLASH_OK
+
+    // Reads block `block` into the driver's buffer; false when the
+    // block is not the device's or the host refuses.
+    @no_alloc
+    fn load(self, block: Int) -> Bool [hw, mutate]
+        if not self.seek_block(block)
+            // cov: skip — every caller checks the block is the device's first
+            return false
+        request(SYS_READ, shblk_fd, addr_of(SH_BLOCK_BUF), BLOCK_BYTES) == 0
+
+    // Opens the file, then moves its position to block `block`'s first
+    // byte; false for a block the device does not have, and when the file
+    // cannot be opened or the host refuses the seek.
+    @no_alloc
+    fn seek_block(self, block: Int) -> Bool [hw, mutate]
+        if block < 0 or block >= self.blocks
+            return false
+        if self.open() < 0
+            // cov: skip — runs only on a machine with no semihosting host, where the program would not have started under QEMU
+            return false
+        request(SYS_SEEK, shblk_fd, block * BLOCK_BYTES, 0) == 0
+
+    // The buffer's 512 bytes written at the file's position.  SYS_WRITE
+    // answers the number of bytes it did not write.
+    @no_alloc
+    fn write_buf(self) -> Bool [hw, mutate]
+        request(SYS_WRITE, shblk_fd, addr_of(SH_BLOCK_BUF), BLOCK_BYTES) == 0
+
+    // The file's handle, opening the file on the first call and creating
+    // it erased when it does not exist; -1 when it cannot be opened.
+    @no_alloc
+    fn open(self) -> Int [hw, mutate]
+        if shblk_tried
+            return shblk_fd
+        shblk_tried = true
+        for i in 0..16
+            hw.mem_write8(addr_of(SH_BLOCK_PATH) + i, str.byte_at_or(BLOCK_FILE, i, 0))
+        let len = str.len(BLOCK_FILE)
+        shblk_fd = request(SYS_OPEN, addr_of(SH_BLOCK_PATH), OPEN_READ_WRITE, len)
+        if shblk_fd < 0
+            shblk_fd = request(SYS_OPEN, addr_of(SH_BLOCK_PATH), OPEN_CREATE, len)
+            if shblk_fd >= 0 and not self.format()
+                // cov: skip — runs only when the host cannot write the file it has just created
+                shblk_fd = -1
+        shblk_fd
+
+    // Every block of the file just created written erased; false when
+    // the host refuses a write.
+    @no_alloc
+    fn format(self) -> Bool [hw, mutate]
+        fill_erased()
+        for _ in 0..self.blocks
+            if not self.write_buf()
+                // cov: skip — runs only when the host cannot write the file it has just created
+                return false
+        true
+
+// Every byte of the buffer erased.
+@no_alloc
+fn fill_erased() [hw]
+    for i in 0..BLOCK_BYTES
+        hw.mem_write8(addr_of(SH_BLOCK_BUF) + i, ERASED)
+
+// A semihosting request whose parameter block is the three words `a`,
+// `b` and `c`; its answer, from r0.
+@no_alloc
+fn request(op: Int, a: Int, b: Int, c: Int) -> Int [hw]
+    let args = addr_of(SH_BLOCK_ARGS)
+    hw.mem_write32(args, a)
+    hw.mem_write32(args + 4, b)
+    hw.mem_write32(args + 8, c)
+    hw.semihost(op, args)

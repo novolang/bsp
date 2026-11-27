@@ -1,0 +1,28 @@
+// orbit/bsp/nordic/nrf53/nrf5340-dk/src/bsp.nv
+//
+// The nrf5340-dk board.  Its chip is the package `nrf5340`, in `chips/`
+// beside this package's directory: the clock, the interrupt lines, the
+// peripherals and the hooks that drive them.  The build reads the chip's
+// src/chip.nv and this file as one board layer.  This file holds what is
+// around the chip: the pins of the `board` block.
+bsp Nrf5340dk
+    chip          "nrf5340"
+
+    // hand-edit board begin: the SVD does not describe the board's pins
+    // PCA10095 wiring (nRF5340 DK user guide).  The LEDs and buttons
+    // are active low.  Pin numbers are port 0's, as the nRF GPIO takes
+    // them (32 × port + pin).  The debug UART is VCOM0.
+    board
+        led1     28
+        led2     29
+        led3     30
+        led4     31
+        button1  23
+        button2  24
+        button3  8
+        button4  9
+        uart_txd 20
+        uart_rxd 22
+        uart_rts 19
+        uart_cts 21
+    // hand-edit board end

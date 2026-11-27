@@ -1,0 +1,357 @@
+// nrf_twim — the TWIM, the two-wire interface controller with EasyDMA of
+// Nordic's nRF52 chips, as an I2C controller: writes, reads, and a write
+// followed by a read in one transaction with a repeated start.
+//
+// The TWIM moves bytes between its pins and RAM by DMA.  A transaction
+// is an address, a RAM address and a byte count for each direction
+// (TXD.PTR and TXD.MAXCNT, RXD.PTR and RXD.MAXCNT) and a start task;
+// the controller sends START, the address and the bytes, and stops only
+// when a STOP task tells it to.  The shortcuts do that without the
+// program: LASTTX_STOP ends a write after its last byte, LASTRX_STOP
+// ends a read before the NACK of its last byte, and LASTTX_STARTRX
+// starts the read of `write_read` the moment the write's last byte is
+// out, which is the repeated START, with no STOP between the two
+// (nRF52840 Product Specification, TWIM, "Master repeated start
+// sequence").  The STOPPED event says the bus is released and EasyDMA is
+// done with the buffers.  A NACK of the address or of a byte raises
+// EVENTS_ERROR and sets ERRORSRC.ANACK or ERRORSRC.DNACK, and the
+// controller then waits for a STOP task that the shortcuts, which wait
+// for a last byte, will not give, so the driver gives it.
+//
+// EasyDMA reads and writes RAM only.  A list of bytes on a device keeps
+// each element in a slot of its own, so the driver copies the bytes of a
+// write into one static buffer of 255 bytes and the bytes of a read out
+// of another, which the compiler places in `.bss`, and hands EasyDMA
+// their addresses.  255 is the longest transfer on every chip of the
+// family, the nRF52832's MAXCNT being eight bits wide; a write of more
+// is refused rather than split, since a split would put a STOP in the
+// middle of the device's transaction.  A compiler fence stands between
+// each buffer access and the task or event that hands the buffer to
+// EasyDMA or back; the core does not cache RAM, so nothing more is
+// needed.  The buffers are shared by every bus the image has and a
+// transaction is polled to its end, so two buses never use them at once
+// unless an interrupt handler starts a transaction in the middle of
+// another; none of the board's handlers does.
+//
+// The transaction is polled and the TWIM's interrupt is never enabled.
+// The TWIM shares its identity with the SPIM, SPIS, TWIS and the legacy
+// SPI and TWI of the same number (TWIM0 is identity 3 and TWIM1 is 4, and
+// their interrupt lines are the combined ones the board declares): the
+// identity has one ENABLE register, which holds 6 for a TWIM and 7 for a
+// SPIM, and one set of PSEL registers.  A bus is I2C or SPI and
+// not both, so a board names a different instance for `hal.spi`, and
+// `started` below treats an ENABLE that is not 6 as a bus nobody has
+// started as I2C.
+//
+// The pins are open drain with the input buffer connected (PIN_CNF drive
+// S0D1, as the product specification's pin table asks).  The DKs have
+// no I2C pull-ups of their own, so a board may name the chip's internal
+// pull-ups, 13 kOhm each, with `pullup`; a breakout board's own
+// resistors then sit in parallel, which the rise time at 100 kHz and
+// 400 kHz allows.
+//
+// What embassy-nrf and Zephyr's i2c_nrfx_twim do, read before this
+// driver was written (embassy-nrf/src/twim.rs, nrfx_twim.c; MIT/Apache,
+// nothing written from either): both clear the events and ERRORSRC
+// before they start; both give the STOP task on EVENTS_ERROR and wait for
+// STOPPED, which is what `wait_stopped` does; embassy gives the STOP
+// itself after STARTTX when the buffer is empty, because LASTTX does
+// not fire without a last byte, which is how `transact` addresses a
+// device with nothing to send; both compare TXD.AMOUNT and RXD.AMOUNT
+// with the count after the stop, so a transfer cut short is an error;
+// both refuse a buffer in flash, which this driver cannot pass, its
+// buffers being statics.  Zephyr concatenates a message that is not in
+// RAM into a driver buffer, the same copy this driver always makes.
+// Zephyr and nrfx recover a stuck bus by disabling the TWIM and
+// clocking SCL nine times; this driver does not (below).
+//
+// Errata.  nRF52 anomaly 109, which nrfx works around in its TWIM driver
+// with a frequency of 0 between the transactions of a repeated start, is
+// present on the nRF52832 only (nrf52_erratas.h tests the nRF52832
+// revisions alone), so it does not apply to the nRF52840, and nrfx's
+// configuration for the nRF52840 has no switch for it; nrfx_twim.c works
+// around no other anomaly of any nRF52 chip.  The
+// nRF54LM20A's anomaly 105, a TWIM that stays unresponsive when it is
+// disabled in the middle of a transaction with clock stretching, is the
+// reason this driver never disables the TWIM while a transaction runs:
+// it disables it only in `init`, before a transaction, and a transaction
+// that does not finish is stopped with the STOP task and left enabled.
+//
+// NOT IMPLEMENTED: the recovery of a bus a device holds low (nine clocks
+// on SCL and a STOP, which needs the TWIM disabled and so risks anomaly
+// 105 on the nRF54L); a transaction that does not finish answers false
+// and the next one tries again.  10-bit addresses.  A transfer of more
+// than 255 bytes.  Clock stretching beyond what the controller does by
+// itself.  The 1 Mbit/s rate, which the nRF52840's TWIM does not offer.
+//
+// SVD notes: Nordic's nrf52840.svd declares TWIM0 and TWIM1 with a field
+// for each bit and the same registers at the same offsets as SPIM0 and
+// SPIM1; the type below declares the registers the driver uses, with no
+// fields.
+
+use embedded_hal
+use nrf_gpio
+
+pub peripheral type NrfTwim
+    register TASKS_STARTRX at 0x000 : u32
+    register TASKS_STARTTX at 0x008 : u32
+    register TASKS_STOP at 0x014 : u32
+    register EVENTS_STOPPED at 0x104 : u32
+    register EVENTS_ERROR at 0x124 : u32
+    register EVENTS_LASTRX at 0x15C : u32
+    register EVENTS_LASTTX at 0x160 : u32
+    register SHORTS at 0x200 : u32
+    register INTENCLR at 0x308 : u32
+    register ERRORSRC at 0x4C4 : u32
+    register ENABLE at 0x500 : u32
+    register PSEL_SCL at 0x508 : u32
+    register PSEL_SDA at 0x50C : u32
+    register FREQUENCY at 0x524 : u32
+    register RXD_PTR at 0x534 : u32
+    register RXD_MAXCNT at 0x538 : u32
+    register RXD_AMOUNT at 0x53C : u32
+    register TXD_PTR at 0x544 : u32
+    register TXD_MAXCNT at 0x548 : u32
+    register TXD_AMOUNT at 0x54C : u32
+    register ADDRESS at 0x588 : u32
+
+// SHORTS: the end of the write starts the read, the end of the write
+// stops the bus, the end of the read stops the bus.
+let SHORT_LASTTX_STARTRX = 0x80
+let SHORT_LASTTX_STOP = 0x200
+let SHORT_LASTRX_STOP = 0x1000
+
+// ERRORSRC: the overrun, the NACK of the address and the NACK of a data
+// byte; a write of 1 to a bit clears it.
+let ERR_ALL = 7
+
+// ENABLE: the value that makes the block a TWIM.  A SPIM's is 7.
+let ENABLE_TWIM = 6
+
+// PIN_CNF for an I2C line: an input with the input buffer connected,
+// drive S0D1 (bits 8 to 10 = 6), and, for the internal pull-up, PULL 3.
+let PIN_I2C = 0x600
+let PIN_I2C_PULLUP = 0x60C
+
+// The longest transfer on any chip of the family.
+let MAX_BYTES = 255
+
+// The polls a wait makes before it gives up: a transaction of 255 bytes
+// at 100 kHz takes 23 ms, and at the core's 64 MHz a poll takes well
+// under a microsecond, so this is over a tenth of a second at the very
+// least and under a second.
+let POLLS = 4000000
+
+// The DMA buffers: the bytes of the write, and the bytes of the read.
+static TWIM_TX : [u8; 255]
+static TWIM_RX : [u8; 255]
+
+// An I2C bus on one TWIM.  `scl` and `sda` are its pins (32 × port + n),
+// `gpio` the ports they are on, and `pullup` 1 to switch the chip's
+// internal pull-ups on.
+pub @value
+struct NrfI2c
+    twim: NrfTwim
+    gpio: NrfGpio
+    scl: Int
+    sda: Int
+    pullup: Int
+
+// A PSEL value: the pin, or 0xFFFFFFFF (bit 31, CONNECT, set) for a pin
+// not connected, which is -1 cut to the register's 32 bits.
+@no_alloc
+fn twim_psel(pin: Int) -> Int
+    pin & 0xFFFFFFFF
+
+// The FREQUENCY value for `freq` Hz: the fastest of 100, 250 and 400 kHz
+// at or below it, or 100 kHz for a rate below that or one of 0 or less.
+@no_alloc
+pub fn twim_frequency(freq: Int) -> Int
+    if freq >= 400000
+        return 0x06400000
+    if freq >= 250000
+        return 0x04000000
+    0x01980000
+
+// The controller's operations carry the names of embedded-hal-nv's
+// `I2cBus`, as its own methods; `hal.i2c` reaches them through the
+// board's `@hal(i2c)` function.
+impl NrfI2c
+    // Connects the pins, open drain with their input buffers connected
+    // and, if the board asks, the internal pull-ups, sets the rate with
+    // the TWIM disabled, and enables it (ENABLE 6).  Nothing in the
+    // TWIM's interrupt is enabled: every transaction is polled.
+    @no_alloc
+    fn init(self, freq: Int) [hw]
+        self.twim.enable_write(0)
+        let cnf = if self.pullup != 0 then PIN_I2C_PULLUP else PIN_I2C
+        self.gpio.port_of(self.scl).pin_cnf_write(self.scl & 31, cnf)
+        self.gpio.port_of(self.sda).pin_cnf_write(self.sda & 31, cnf)
+        self.twim.psel_scl_write(twim_psel(self.scl))
+        self.twim.psel_sda_write(twim_psel(self.sda))
+        self.twim.frequency_write(twim_frequency(freq))
+        self.twim.intenclr_write(0xFFFFFFFF)
+        self.twim.shorts_write(0)
+        self.twim.enable_write(ENABLE_TWIM)
+
+    // Starts the bus at 100 kHz when nothing has started it: ENABLE is
+    // not 6, which is also what it reads when the SPIM of the same
+    // identity has been started.
+    @no_alloc
+    fn started(self) [hw]
+        if self.twim.enable_read() != ENABLE_TWIM
+            self.init(100000)
+
+    // Waits for the STOPPED event, giving the STOP task on an ERROR
+    // event: whether STOPPED arrived.  On a timeout the STOP is given
+    // once more and the TWIM stays enabled.
+    @no_alloc
+    fn wait_stopped(self) -> Bool [hw]
+        var stopped = false
+        for _i in 0..POLLS
+            if self.twim.events_stopped_read() != 0
+                stopped = true
+                break
+            if self.twim.events_error_read() != 0
+                self.twim.events_error_write(0)
+                self.twim.tasks_stop_write(1)
+        if not stopped
+            // cov: skip — reached only when the bus never reaches its STOP, a device holding SCL or SDA low, which the bench cannot cause
+            self.twim.tasks_stop_write(1)
+        stopped
+
+    // One transaction with `ntx` bytes from the write buffer and `nrx`
+    // bytes into the read buffer, to the device at the 7-bit address
+    // `addr`: a write alone, a read alone, a write and a read joined by
+    // a repeated START, or, with neither, the address alone.  Answers
+    // whether the device acknowledged the address and every byte and
+    // every byte moved.
+    @no_alloc
+    fn transact(self, addr: Int, ntx: Int, nrx: Int) -> Bool [hw]
+        self.started()
+        let t = self.twim
+        t.address_write(addr & 0x7F)
+        t.events_stopped_write(0)
+        t.events_error_write(0)
+        t.events_lasttx_write(0)
+        t.events_lastrx_write(0)
+        t.errorsrc_write(ERR_ALL)
+        t.txd_ptr_write(addr_of(TWIM_TX))
+        t.txd_maxcnt_write(ntx)
+        t.rxd_ptr_write(addr_of(TWIM_RX))
+        t.rxd_maxcnt_write(nrx)
+        if ntx > 0 and nrx > 0
+            t.shorts_write(SHORT_LASTTX_STARTRX | SHORT_LASTRX_STOP)
+        else if ntx > 0
+            t.shorts_write(SHORT_LASTTX_STOP)
+        else
+            t.shorts_write(SHORT_LASTRX_STOP)
+        // EasyDMA reads the write buffer when the start task runs, so the
+        // program's stores to it must not move past the task.
+        hw.compiler_fence()
+        if ntx > 0
+            t.tasks_starttx_write(1)
+        else if nrx > 0
+            t.tasks_startrx_write(1)
+        else
+            // No last byte, so no LASTTX: the STOP is the program's.
+            t.tasks_starttx_write(1)
+            t.tasks_stop_write(1)
+        let stopped = self.wait_stopped()
+        // STOPPED says EasyDMA is done with the buffers, so the
+        // program's reads of the read buffer must not move ahead of it.
+        hw.compiler_fence()
+        t.shorts_write(0)
+        let err = t.errorsrc_read() & ERR_ALL
+        t.errorsrc_write(ERR_ALL)
+        stopped and err == 0 and (ntx == 0 or t.txd_amount_read() == ntx) and (nrx == 0 or t.rxd_amount_read() == nrx)
+
+    // Copies the bytes of `data` into the write buffer.
+    @no_alloc
+    fn load(self, data: [u8]) [hw]
+        var i = 0
+        for b in data
+            hw.mem_write8(addr_of(TWIM_TX) + i, b as Int)
+            i = i + 1
+
+    // The `n` bytes the read buffer holds, as a list.  A list of bytes
+    // takes an 8-byte slot in the arena for each element on a device,
+    // which is the rt tier's.
+    @tier(rt)
+    // cov: skip — runs only when a device answers a read, which a bus with nothing on it cannot give; the driver rig's boards will
+    fn unload(self, n: Int) -> [u8] [hw]
+        var out: [u8] = list.with_capacity(n)
+        for i in 0..n
+            let _ = list.try_push(out, (hw.mem_read8(addr_of(TWIM_RX) + i) & 0xFF) as u8)
+        out
+
+    // Writes `data`, at most 255 bytes, to the device at `addr` in one
+    // transaction: true when the device acknowledged its address and
+    // every byte.  An empty `data` addresses the device alone, which
+    // tells whether it is there.
+    @no_alloc
+    fn write(self, addr: Int, data: [u8]) -> Bool [hw]
+        let n = list.len(data)
+        if n > MAX_BYTES
+            return false
+        self.load(data)
+        self.transact(addr, n, 0)
+
+    // Reads `n` bytes, taken as 1 to 255, from the device at `addr`:
+    // the bytes, or None when the device did not acknowledge.
+    @tier(rt)
+    fn read(self, addr: Int, n: Int) -> ?[u8] [hw]
+        let count = if n < 1 then 1 else if n > MAX_BYTES then MAX_BYTES else n
+        if self.transact(addr, 0, count)
+            // cov: skip — runs only when a device answers a read, which a bus with nothing on it cannot give; the driver rig's boards will
+            return Some(self.unload(count))
+        None
+
+    // Writes `tx`, at most 255 bytes, to the device at `addr`, then
+    // reads `n` bytes, taken as 1 to 255, after a repeated START, with
+    // no STOP between: the register read most devices answer.  None
+    // when the device did not acknowledge, or `tx` is longer than 255
+    // bytes.
+    @tier(rt)
+    fn write_read(self, addr: Int, tx: [u8], n: Int) -> ?[u8] [hw]
+        let count = if n < 1 then 1 else if n > MAX_BYTES then MAX_BYTES else n
+        let m = list.len(tx)
+        if m > MAX_BYTES
+            return None
+        if m == 0
+            return self.read(addr, count)
+        self.load(tx)
+        if self.transact(addr, m, count)
+            // cov: skip — runs only when a device answers a write and the read after it, which a bus with nothing on it cannot give; the driver rig's boards will
+            return Some(self.unload(count))
+        None
+
+// Whether the nRF52 and nRF53 TWIM the driver enabled holds the internal oscillator (1) or not
+// (0), kept by `core.power.hold_flag`.
+static TWIM_HELD : [u8; 1]
+
+// What the bus needs from the clocks.  TWIM runs on the internal
+// high-frequency oscillator and gains accuracy from the crystal (Nordic
+// Academy, clock sources), so it pins HFINT, from the ENABLE `resume`
+// writes to the one `suspend` clears.  The block's configuration registers
+// are taken to keep their values with ENABLE at 0 (the `keeps_state`
+// default); that is not verified on a chip.  The driver's own `init`
+// enables the block without a hold: the hold is the policy's, taken by
+// `resume`.
+impl Powered for NrfI2c
+    fn pins(self) -> Int
+        int.shl(1, core.power.HFINT)
+
+    // Disabled, with the hold given back.
+    // A TWIM is not disabled in the middle of a transaction (the anomaly the
+    // `wait_stopped` comment names); `suspend` is called between transactions.
+    @no_alloc
+    fn suspend(self) [hw, mutate]
+        self.twim.enable_write(0)
+        core.power.release_flag(core.power.HFINT, addr_of(TWIM_HELD))
+
+    // Enabled again, with the hold.
+    @no_alloc
+    fn resume(self) [hw, mutate]
+        self.twim.enable_write(ENABLE_TWIM)
+        core.power.hold_flag(core.power.HFINT, addr_of(TWIM_HELD))

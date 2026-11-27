@@ -1,0 +1,212 @@
+// nrf_uart — the UART of Nordic's nRF51: transmit, receive, and a
+// receive an interrupt completes.
+//
+// The nRF51's UART has no EasyDMA: a byte to send is written to TXD,
+// and the TXDRDY event says it has left; a byte that arrives sets the
+// RXDRDY event and waits in RXD, behind which the receiver holds up to
+// five more (nRF51 Series Reference Manual v3.0, the UART chapter).  The registers
+// are declared once, below, at their offsets in the block; a board
+// names its instance, `NrfUart.of(UART0)`.  This is not the nRF52's
+// UARTE, which nrf_uarte drives: the pin registers are named PSELTXD
+// and so on, the enable value is 4 rather than 8, and the data moves
+// through registers rather than RAM.
+//
+// `init` connects the pins in the GPIO first, as the reference manual
+// asks (TXD an output driven high, RXD an input, and RTS and
+// CTS the same when flow control is on), then enables the UART and
+// starts both the transmitter and the receiver.  Starting the receiver
+// with the transmitter is also the workaround for the chip's anomaly 58
+// (nRF51822-PAN v2.4): with flow control, a UART whose transmitter alone
+// was started drives RTS low for one clock cycle at the start of each
+// byte it sends, and the peer sends into a receiver that is off.
+// CONFIG is written and never read back: its read value is wrong
+// (anomaly 40).
+//
+// `NrfUartSerial` implements embedded-hal-nv's `UartTx` and `UartRx`.
+// A receive armed through `read_arm` completes from the UART's receive
+// interrupt: the board's `@isr` for UART0 calls `on_interrupt`, which
+// takes the byte and resolves the caller's Future.  The arm, its
+// inverse and the handler are the driver's own methods, not an
+// implementation of `AsyncRead`, because they keep the armed Future in
+// module state, which is `[mutate]`, and a call through a trait-typed
+// parameter is charged the effects of every implementation in the
+// program.
+
+use core.rt
+use embedded_hal
+use nrf_gpio
+
+pub peripheral type NrfUart
+    register TASKS_STARTRX at 0x0 : u32
+    register TASKS_STARTTX at 0x8 : u32
+    register EVENTS_RXDRDY at 0x108 : u32
+    register EVENTS_TXDRDY at 0x11C : u32
+    register EVENTS_ERROR at 0x124 : u32
+    register INTENSET at 0x304 : u32
+    register INTENCLR at 0x308 : u32
+    register ERRORSRC at 0x480 : u32
+    register ENABLE at 0x500 : u32
+    register PSELRTS at 0x508 : u32
+    register PSELTXD at 0x50C : u32
+    register PSELCTS at 0x510 : u32
+    register PSELRXD at 0x514 : u32
+    register RXD at 0x518 : u32
+    register TXD at 0x51C : u32
+    register BAUDRATE at 0x524 : u32
+    register CONFIG at 0x56C : u32
+
+// ENABLE's value for an enabled UART, INTEN's RXDRDY bit, and the two
+// BAUDRATE values `init` writes: 115200 and 1 Mbaud.
+let UART_ENABLED = 4
+let RXDRDY_BIT = 4
+let BAUD_115200 = 0x01D7E000
+let BAUD_1M = 0x10000000
+
+// The receive an interrupt is to complete: armed or not, the caller's
+// Future, and the count of interrupts taken.  One at a time, because
+// the UART has one receiver.
+var rx_armed = false
+var rx_target: ?Future = None
+var rx_irqs = 0
+
+// A serial port on the UART.  `rts` and `cts` are the flow-control
+// pins, or -1 for a pin not connected.  `flow` is 1 for hardware flow
+// control, with which the UART holds a byte until CTS lets it go and
+// raises RTS while it cannot take one, and 0 for none.  `irq` is the
+// UART's interrupt line, which `read_arm` enables.  `gpio` is the port
+// the pins are on.
+pub @value
+struct NrfUartSerial
+    uart: NrfUart
+    gpio: NrfGpio
+    txd: Int
+    rxd: Int
+    rts: Int
+    cts: Int
+    flow: Int
+    irq: Int
+
+// A PSEL value: the pin, or 0xFFFFFFFF for a pin not connected, which
+// is -1 cut to the register's 32 bits.
+@no_alloc
+fn uart_psel(pin: Int) -> Int
+    pin & 0xFFFFFFFF
+
+impl UartTx for NrfUartSerial
+    // Connects the pins, sets the rate (115200 baud, or 1 Mbaud for any
+    // other rate) and the flow control, enables the UART and starts the
+    // transmitter and the receiver.
+    @no_alloc
+    fn init(self, baud: Int) [hw]
+        self.uart.enable_write(0)
+        self.gpio.set(self.txd, 1)
+        self.gpio.mode(self.txd, 1)
+        self.gpio.mode(self.rxd, 0)
+        if self.flow != 0
+            self.gpio.set(self.rts, 1)
+            self.gpio.mode(self.rts, 1)
+            self.gpio.mode(self.cts, 0)
+        self.uart.pseltxd_write(uart_psel(self.txd))
+        self.uart.pselrxd_write(uart_psel(self.rxd))
+        self.uart.pselrts_write(uart_psel(self.rts))
+        self.uart.pselcts_write(uart_psel(self.cts))
+        if baud == 115200
+            self.uart.baudrate_write(BAUD_115200)
+        else
+            self.uart.baudrate_write(BAUD_1M)
+        self.uart.config_write(self.flow)
+        self.uart.events_rxdrdy_write(0)
+        self.uart.events_txdrdy_write(0)
+        self.uart.events_error_write(0)
+        self.uart.errorsrc_write(15)
+        self.uart.enable_write(UART_ENABLED)
+        self.uart.tasks_starttx_write(1)
+        self.uart.tasks_startrx_write(1)
+
+    // One byte through TXD, waiting for TXDRDY, which the UART raises
+    // once the byte has left the transmit register.  The wait leaves by
+    // `break`, so every line of it runs on every call, also where the
+    // event is already set at the first read, as under QEMU.
+    @no_alloc
+    fn write_byte(self, b: Int) [hw]
+        self.uart.events_txdrdy_write(0)
+        self.uart.txd_write(b & 255)
+        while true
+            if self.uart.events_txdrdy_read() != 0
+                break
+        self.uart.events_txdrdy_write(0)
+
+impl UartRx for NrfUartSerial
+    @no_alloc
+    fn read_byte(self) -> Int [hw]
+        while true
+            match self.try_read_byte()
+                Some(b) => return b
+                None => ()
+
+    // The byte RXD holds, if RXDRDY says one landed.  The event is
+    // cleared before RXD is read, as the reference manual asks: reading RXD lets the next
+    // byte of the receiver's buffer into it, which raises the event
+    // again, and a clear after the read would lose that.
+    @no_alloc
+    fn try_read_byte(self) -> ?Int [hw]
+        if self.uart.events_rxdrdy_read() == 0
+            return None
+        self.uart.events_rxdrdy_write(0)
+        Some(self.uart.rxd_read() & 255)
+
+impl NrfUartSerial
+    // Takes the caller's Future, sets the UART's line to the lowest
+    // priority (so the handler runs under the scheduler's critical
+    // sections, never inside them), enables the receive interrupt and
+    // answers 0.  ARMv6-M reaches the NVIC's priority registers a word at
+    // a time, so the line's byte is changed by a read and a write of its
+    // word.  A byte that landed before the arm raises the interrupt at
+    // once.  A second arm while one is outstanding is refused with -1.
+    @no_alloc
+    fn read_arm(self, f: Future) -> Int
+        if rx_armed
+            return -1
+        rx_target = Some(f)
+        rx_armed = true
+        let ipr = 0xE000E400 + (self.irq / 4) * 4
+        let shift = (self.irq & 3) * 8
+        let word = hw.mmio_read(ipr, 32) & (~int.shl(0xFF, shift))
+        hw.mmio_write(ipr, 32, word | int.shl(0xC0, shift))
+        self.uart.intenset_write(RXDRDY_BIT)
+        hw.mmio_write(0xE000E100, 32, int.shl(1, self.irq))
+        0
+
+    // With interrupts masked, so the handler cannot run between the
+    // test and the release: true when a receive was still armed.  The
+    // mask is put back as it was, so a caller that already masked
+    // interrupts keeps them masked.
+    @no_alloc
+    fn read_disarm(self) -> Bool
+        let mask = hw.irq_disable()
+        let was = rx_armed
+        rx_armed = false
+        rx_target = None
+        self.uart.intenclr_write(RXDRDY_BIT)
+        hw.irq_restore(mask)
+        was
+
+    @no_alloc
+    fn read_irqs(self) -> Int
+        rx_irqs
+
+    // The UART's interrupt: on RXDRDY, an armed receive takes the byte
+    // and resolves its Future with it.  The receive interrupt is switched
+    // off again until the next arm, so a byte that arrives with nothing
+    // armed waits in RXD for `try_read_byte`.
+    @no_alloc
+    fn on_interrupt(self)
+        if self.uart.events_rxdrdy_read() != 0
+            rx_irqs = rx_irqs + 1
+            self.uart.intenclr_write(RXDRDY_BIT)
+            let Some(f) = rx_target else return
+            self.uart.events_rxdrdy_write(0)
+            let b = self.uart.rxd_read() & 255
+            rx_armed = false
+            rx_target = None
+            core.rt.future_set(f, b)
